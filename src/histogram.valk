@@ -1,0 +1,196 @@
+
+value HIST_SUB_BUCKETS (64)
+value HIST_GROUPS (25)
+value HIST_NUM_BUCKETS (1600)
+
++ class DistBucket {
+    + upper_us: uint
+    + count: uint
+}
+
+// Compact log-linear latency histogram in microseconds.
+// Exact 1 us resolution up to 127 us, then <= 1.5% relative error up to ~18 minutes.
++ class Histogram {
+    + buckets: Array[uint]
+    + count: uint (0)
+    + sum_us: uint (0)
+    + min_us: uint (0)
+    + max_us: uint (0)
+
+    + static fn new() Histogram {
+        return Histogram {
+            buckets: Array[uint]{ 0 x HIST_NUM_BUCKETS }
+        }
+    }
+
+    + fn reset() {
+        let i: uint = 0
+        while i < HIST_NUM_BUCKETS {
+            this.buckets[i] = 0
+            i++
+        }
+        this.count = 0
+        this.sum_us = 0
+        this.min_us = 0
+        this.max_us = 0
+    }
+
+    + fn record(us: uint) {
+        let idx = hist_bucket_index(us)
+        this.buckets[idx] = this.buckets[idx] + 1
+        if this.count == 0 {
+            this.min_us = us
+            this.max_us = us
+        } else {
+            if us < this.min_us : this.min_us = us
+            if us > this.max_us : this.max_us = us
+        }
+        this.count++
+        this.sum_us += us
+    }
+
+    + fn merge(other: Histogram) {
+        if other.count == 0 : return
+        if this.count == 0 {
+            this.min_us = other.min_us
+            this.max_us = other.max_us
+        } else {
+            if other.min_us < this.min_us : this.min_us = other.min_us
+            if other.max_us > this.max_us : this.max_us = other.max_us
+        }
+        this.count += other.count
+        this.sum_us += other.sum_us
+        let i: uint = 0
+        while i < HIST_NUM_BUCKETS {
+            let v = other.buckets[i]
+            if v > 0 : this.buckets[i] = this.buckets[i] + v
+            i++
+        }
+    }
+
+    + fn copy() Histogram {
+        let out = Histogram.new()
+        out.merge(this)
+        return out
+    }
+
+    + fn mean_us() f64 {
+        if this.count == 0 : return 0.0
+        return this.sum_us.to(f64) / this.count.to(f64)
+    }
+
+    + fn percentile(p: f64) uint {
+        if this.count == 0 : return 0
+        if p <= 0.0 : return this.min_us
+        if p >= 100.0 : return this.max_us
+
+        let target_f = (p / 100.0) * this.count.to(f64)
+        let target = target_f.to(uint)
+        if target_f > target.to(f64) : target++
+        if target == 0 : target = 1
+
+        let seen: uint = 0
+        let i: uint = 0
+        while i < HIST_NUM_BUCKETS {
+            seen += this.buckets[i]
+            if seen >= target {
+                let v = hist_bucket_value(i)
+                if v < this.min_us : return this.min_us
+                if v > this.max_us : return this.max_us
+                return v
+            }
+            i++
+        }
+        return this.max_us
+    }
+
+    // Builds `num_bars` buckets from min_us to max_us (log-spaced when outliers span >8x).
+    + fn distribution(num_bars: uint (10)) Array[DistBucket] {
+        let bars = Array[DistBucket]{}
+        if this.count == 0 || num_bars == 0 : return bars
+
+        let lo = this.min_us
+        let hi = this.max_us
+        if hi <= lo {
+            bars.append(DistBucket { upper_us: hi, count: this.count })
+            return bars
+        }
+
+        let use_log = hi > (lo > 0 ? lo * 8 : 64)
+        if use_log {
+            let idx_lo = hist_bucket_index(lo)
+            let idx_hi = hist_bucket_index(hi)
+            if idx_hi <= idx_lo {
+                bars.append(DistBucket { upper_us: hi, count: this.count })
+                return bars
+            }
+            let idx_span = idx_hi - idx_lo
+            let i: uint = 0
+            while i < num_bars {
+                let upper_idx = i + 1 == num_bars ? idx_hi : idx_lo + (idx_span * (i + 1)) / num_bars
+                let upper = i + 1 == num_bars ? hi : hist_bucket_value(upper_idx)
+                if upper > hi : upper = hi
+                bars.append(DistBucket { upper_us: upper, count: 0 })
+                i++
+            }
+            let b = idx_lo
+            while b <= idx_hi {
+                let c = this.buckets[b]
+                if c > 0 {
+                    let slot = ((b - idx_lo) * num_bars) / (idx_span + 1)
+                    if slot >= num_bars : slot = num_bars - 1
+                    bars[slot].count += c
+                }
+                b++
+            }
+            return bars
+        }
+
+        let span = hi - lo
+        let i: uint = 0
+        while i < num_bars {
+            let upper = i + 1 == num_bars ? hi : lo + (span * (i + 1)) / num_bars
+            bars.append(DistBucket { upper_us: upper, count: 0 })
+            i++
+        }
+
+        let b: uint = 0
+        while b < HIST_NUM_BUCKETS {
+            let c = this.buckets[b]
+            if c > 0 {
+                let v = hist_bucket_value(b)
+                if v < lo : v = lo
+                if v > hi : v = hi
+                let slot = ((v - lo) * num_bars) / (span + 1)
+                if slot >= num_bars : slot = num_bars - 1
+                bars[slot].count += c
+            }
+            b++
+        }
+        return bars
+    }
+}
+
+fn hist_bucket_index(us: uint) uint {
+    if us < HIST_SUB_BUCKETS : return us
+    // Find position of highest set bit (guaranteed >= 6 since us >= 64)
+    let tmp = us
+    let bit: uint = 0
+    while tmp > 1 {
+        tmp = tmp >> 1
+        bit++
+    }
+    let shift = bit - 6
+    let idx = (shift + 1) * HIST_SUB_BUCKETS + ((us >> shift) - HIST_SUB_BUCKETS)
+    if idx >= HIST_NUM_BUCKETS : return HIST_NUM_BUCKETS - 1
+    return idx
+}
+
+fn hist_bucket_value(idx: uint) uint {
+    if idx < HIST_SUB_BUCKETS : return idx
+    let shift = (idx / HIST_SUB_BUCKETS) - 1
+    let sub = idx % HIST_SUB_BUCKETS
+    let lo = (HIST_SUB_BUCKETS + sub) << shift
+    let half = (1.to(uint) << shift) >> 1
+    return lo + half
+}

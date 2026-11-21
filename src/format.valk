@@ -1,0 +1,113 @@
+
+// Parses duration strings such as "500ms", "10s", "1.5s", "2m", "1h", or bare seconds ("10").
++ fn parse_duration_ms(raw: String) uint !ConfigError {
+    let s = raw.trim().lower()
+    if s.is_empty() : throw .invalid_duration("Duration cannot be empty")
+
+    let unit_ms: f64 = 1000.0
+    let num_str = s
+    if s.ends_with("ms") {
+        unit_ms = 1.0
+        num_str = s.range(0, s.bytes - 2).trim()
+    } else if s.ends_with("s") {
+        unit_ms = 1000.0
+        num_str = s.range(0, s.bytes - 1).trim()
+    } else if s.ends_with("m") {
+        unit_ms = 60_000.0
+        num_str = s.range(0, s.bytes - 1).trim()
+    } else if s.ends_with("h") {
+        unit_ms = 3_600_000.0
+        num_str = s.range(0, s.bytes - 1).trim()
+    }
+
+    if num_str.is_empty() : throw .invalid_duration("Invalid duration: '" + raw + "'")
+    let val = num_str.to_float() ! throw .invalid_duration("Invalid duration: '" + raw + "'")
+    if val <= 0.0 : throw .invalid_duration("Duration must be greater than zero: '" + raw + "'")
+
+    let ms_f = val * unit_ms
+    if ms_f < 1.0 : return 1
+    return (ms_f + 0.5).to(uint)
+}
+
++ fn format_duration_us(us: uint) String {
+    if us < 1000 : return "%{us} µs"
+    if us < 10_000 {
+        let ms = us.to(f64) / 1000.0
+        return "%{ms:.2f} ms"
+    }
+    if us < 1_000_000 {
+        let ms = us.to(f64) / 1000.0
+        return "%{ms:.1f} ms"
+    }
+    let sec = us.to(f64) / 1_000_000.0
+    if sec < 60.0 : return "%{sec:.2f} s"
+    let total_s = sec.to(uint)
+    let mins = total_s / 60
+    let rem = total_s % 60
+    return "%{mins}m %{rem:02}s"
+}
+
++ fn format_duration_sec(sec: f64) String {
+    if sec < 0.0 : sec = 0.0
+    if sec < 60.0 : return "%{sec:.2f} s"
+    let total_s = sec.to(uint)
+    let mins = total_s / 60
+    let rem = total_s % 60
+    return "%{mins}m %{rem:02}s"
+}
+
++ fn format_bytes(bytes: uint) String {
+    if bytes < 1024 : return "%{bytes} B"
+    let kb = bytes.to(f64) / 1024.0
+    if kb < 1024.0 : return "%{kb:.2f} KB"
+    let mb = kb / 1024.0
+    if mb < 1024.0 : return "%{mb:.2f} MB"
+    let gb = mb / 1024.0
+    return "%{gb:.2f} GB"
+}
+
++ fn format_rate(bytes_per_sec: f64) String {
+    if bytes_per_sec < 1024.0 : return "%{bytes_per_sec:.0f} B/s"
+    let kb = bytes_per_sec / 1024.0
+    if kb < 1024.0 : return "%{kb:.2f} KB/s"
+    let mb = kb / 1024.0
+    if mb < 1024.0 : return "%{mb:.2f} MB/s"
+    let gb = mb / 1024.0
+    return "%{gb:.2f} GB/s"
+}
+
++ fn format_count(n: uint) String {
+    let raw = n.to_string()
+    if raw.bytes <= 3 : return raw
+    let buf = ByteBuffer.new(raw.bytes + raw.bytes / 3)
+    let i: uint = 0
+    while i < raw.bytes {
+        if i > 0 && (raw.bytes - i) % 3 == 0 : buf.write_byte(',')
+        buf.write_byte(raw[i])
+        i++
+    }
+    return buf.to_string()
+}
+
++ fn format_rps(rps: f64) String {
+    if rps < 0.0 : rps = 0.0
+    if rps >= 1000.0 {
+        let whole = rps.to(uint)
+        let frac = ((rps - whole.to(f64)) * 10.0 + 0.5).to(uint)
+        if frac >= 10 {
+            return format_count(whole + 1) + ".0"
+        }
+        return format_count(whole) + "." + frac.to_string()
+    }
+    return "%{rps:.1f}"
+}
+
++ fn pad_left(s: String, width: uint) String {
+    if s.bytes >= width : return s
+    return " ".repeat(width - s.bytes) + s
+}
+
++ fn pad_right(s: String, width: uint) String {
+    if s.bytes >= width : return s
+    return s + " ".repeat(width - s.bytes)
+}

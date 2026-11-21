@@ -1,0 +1,81 @@
+
+use valk.url
+use valk.http
+
++ union ConfigError {
+    invalid_url(String)
+    invalid_duration(String)
+    invalid_header(String)
+    invalid_option(String)
+    file_read(String)
+
+    + get message: String {
+        return match this : String {
+            .invalid_url(m) => m
+            .invalid_duration(m) => m
+            .invalid_header(m) => m
+            .invalid_option(m) => m
+            .file_read(m) => m
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}
+
++ class HeaderPair {
+    + name: String
+    + value: String
+}
+
++ class RunConfig {
+    + url: String ("")
+    + method: String ("GET")
+    + connections: uint (50)
+    + threads: uint (1)
+    + duration_ms: uint (10_000)
+    + max_requests: uint (0)
+    + timeout_ms: uint (10_000)
+    + rate_limit: f64 (0.0)
+    + headers: Array[HeaderPair] (.{})
+    + body: String ("")
+    + http2: bool (false)
+    + keep_alive: bool (true)
+    + follow_redirects: bool (true)
+    + insecure: bool (false)
+    + use_tui: bool (true)
+    + json_output: bool (false)
+
+    + fn build_headers() ?http.Headers {
+        if this.headers.length == 0 && this.keep_alive : return null
+        let hh = http.Headers.new()
+        each this.headers as pair {
+            hh.append(pair.name, pair.value)
+        }
+        if !this.keep_alive && !hh.has("connection") {
+            hh.set("Connection", "close")
+        }
+        return hh
+    }
+}
+
++ fn parse_header(raw: String) HeaderPair !ConfigError {
+    let idx = raw.index_of(":") ! throw .invalid_header("Header must be in 'Name: Value' format: '" + raw + "'")
+    let name = raw.range(0, idx).trim()
+    let value = raw.range(idx + 1, raw.bytes - idx - 1).trim()
+    if name.is_empty() : throw .invalid_header("Header name cannot be empty: '" + raw + "'")
+    return HeaderPair { name: name, value: value }
+}
+
++ fn validate_url(raw: String) String !ConfigError {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() : throw .invalid_url("URL cannot be empty")
+    let parsed = url.parse(trimmed)
+    let scheme = parsed.scheme.lower()
+    if scheme != "http" && scheme != "https" {
+        throw .invalid_url("URL scheme must be http or https: '" + trimmed + "'")
+    }
+    if parsed.host.is_empty() : throw .invalid_url("URL is missing a host: '" + trimmed + "'")
+    return trimmed
+}

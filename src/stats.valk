@@ -1,0 +1,212 @@
+
+use valk.http
+use valk.time
+
++ class StatusEntry {
+    + code: uint
+    + count: uint
+}
+
++ class ErrorEntry {
+    + message: String
+    + count: uint
+}
+
++ class RunStats {
+    + hist: Histogram
+    + total_requests: uint (0)
+    + ok_requests: uint (0)
+    + err_requests: uint (0)
+    + bytes_read: uint (0)
+    + status_counts: Map[uint] (.{})
+    + error_counts: Map[uint] (.{})
+
+    + static fn new() RunStats {
+        return RunStats {
+            hist: Histogram.new()
+        }
+    }
+
+    + fn reset() {
+        this.hist.reset()
+        this.total_requests = 0
+        this.ok_requests = 0
+        this.err_requests = 0
+        this.bytes_read = 0
+        this.status_counts.clear()
+        this.error_counts.clear()
+    }
+
+    + fn record_response(status: u16, latency_us: uint, bytes: uint) {
+        this.total_requests++
+        if status >= 200 && status < 400 : this.ok_requests++
+        else : this.err_requests++
+        this.bytes_read += bytes
+        this.hist.record(latency_us)
+        let key = status.to_string()
+        let prev = this.status_counts.get(key) !? 0
+        this.status_counts.set(key, prev + 1)
+    }
+
+    + fn record_error(label: String, latency_us: uint) {
+        this.total_requests++
+        this.err_requests++
+        this.hist.record(latency_us)
+        let prev = this.error_counts.get(label) !? 0
+        this.error_counts.set(label, prev + 1)
+    }
+
+    + fn merge(other: RunStats) {
+        if other.total_requests == 0 : return
+        this.total_requests += other.total_requests
+        this.ok_requests += other.ok_requests
+        this.err_requests += other.err_requests
+        this.bytes_read += other.bytes_read
+        this.hist.merge(other.hist)
+
+        each other.status_counts as count, code {
+            let prev = this.status_counts.get(code) !? 0
+            this.status_counts.set(code, prev + count)
+        }
+        each other.error_counts as count, msg {
+            let prev = this.error_counts.get(msg) !? 0
+            this.error_counts.set(msg, prev + count)
+        }
+    }
+
+    + fn copy() RunStats {
+        let out = RunStats.new()
+        out.merge(this)
+        return out
+    }
+
+    + fn sorted_statuses() Array[StatusEntry] {
+        let list = Array[StatusEntry]{}
+        each this.status_counts as count, key {
+            let code = key.to_uint() !? 0
+            list.append(StatusEntry { code: code, count: count })
+        }
+        list.sort(fn(a: StatusEntry, b: StatusEntry) bool { return a.code < b.code })
+        return list
+    }
+
+    + fn sorted_errors() Array[ErrorEntry] {
+        let list = Array[ErrorEntry]{}
+        each this.error_counts as count, msg {
+            list.append(ErrorEntry { message: msg, count: count })
+        }
+        list.sort(fn(a: ErrorEntry, b: ErrorEntry) bool {
+            if a.count != b.count : return a.count > b.count
+            return a.message < b.message
+        })
+        return list
+    }
+
+    + fn success_rate() f64 {
+        if this.total_requests == 0 : return 0.0
+        return (this.ok_requests.to(f64) / this.total_requests.to(f64)) * 100.0
+    }
+}
+
++ class Snapshot {
+    + stats: RunStats
+    + elapsed_us: uint
+    + active_connections: uint
+    + done: bool
+
+    + fn elapsed_sec() f64 {
+        if this.elapsed_us == 0 : return 0.000001
+        return this.elapsed_us.to(f64) / 1_000_000.0
+    }
+
+    + fn rps() f64 {
+        return this.stats.total_requests.to(f64) / this.elapsed_sec()
+    }
+
+    + fn bytes_per_sec() f64 {
+        return this.stats.bytes_read.to(f64) / this.elapsed_sec()
+    }
+}
+
++ class SharedRun $atomic {
+    + stats: Lock[RunStats]
+    + stop: bool (false)
+    + started_us: uint (0)
+    + finished_us: uint (0)
+    + req_claimed: uint (0)
+    + active_conns: uint (0)
+    + done_threads: uint (0)
+    + total_threads: uint (0)
+
+    + static fn new(total_threads: uint) SharedRun !InitError {
+        return SharedRun {
+            stats: Lock[RunStats].new(RunStats.new()) !>
+            started_us: time.mono_us()
+            total_threads: total_threads
+        }
+    }
+
+    + fn claim_request(max_requests: uint) bool {
+        if max_requests == 0 : return true
+        while true {
+            let cur = atomic_load(this.req_claimed)
+            if cur >= max_requests : return false
+            if atomic_cas(this.req_claimed, cur, cur + 1) : return true
+        }
+    }
+
+    + fn is_done() bool {
+        return atomic_load(this.done_threads) >= this.total_threads
+    }
+
+    + fn flush_delta(local_stats: RunStats) {
+        if local_stats.total_requests == 0 : return
+        lock this.stats as g {
+            g.merge(local_stats)
+        }
+        local_stats.reset()
+    }
+
+    + fn snapshot() Snapshot {
+        let done = this.is_done()
+        let fin = atomic_load(this.finished_us)
+        let now = fin > 0 ? fin : time.mono_us()
+        let elapsed = now > this.started_us ? now - this.started_us : 0
+        let copied = RunStats.new()
+        lock this.stats as g {
+            copied.merge(g)
+        }
+        return Snapshot {
+            stats: copied
+            elapsed_us: elapsed
+            active_connections: atomic_load(this.active_conns)
+            done: done
+        }
+    }
+}
+
++ fn describe_http_error(err: http.HttpError) String {
+    let io_err = err.io_error()
+    if isset(io_err) {
+        return match io_err : String {
+            .timeout => "timeout"
+            .closed => "connection closed"
+            .read => "read error"
+            .write => "write error"
+            .cancelled => "cancelled"
+            default => "io: " + io_err.to_string()
+        }
+    }
+    return match err : String {
+        .net(.connect) => "connection failed"
+        .net(.invalid_host) => "dns lookup failed"
+        .net(.ssl) => "tls error"
+        .net(.max_connections) => "too many open files"
+        .too_many_redirects => "too many redirects"
+        .invalid_response => "invalid response"
+        .response_too_large => "response too large"
+        .invalid_request => "invalid request"
+        .invalid_url => "invalid url"
+        default => err.to_string()
+    }
+}

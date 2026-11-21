@@ -1,0 +1,346 @@
+
+use tui
+
+// Custom Unicode bar sparkline widget for live RPS history.
+class SparklineWidget is tui.Widget {
+    values: Array[f64]
+    title: String
+    bar_style: tui.Style
+
+    + fn render(area: tui.Rect, buf: tui.Buffer) {
+        let blk = tui.Block {
+            title: this.title
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.bright_black())
+            title_style: tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+        }
+        blk.render(area, buf)
+        let inner = blk.inner(area)
+        if inner.is_empty() : return
+
+        let count = this.values.length
+        if count == 0 : return
+
+        let width = inner.width
+        let start = count > width ? count - width : 0
+        let max_v: f64 = 1.0
+        let i = start
+        while i < count {
+            if this.values[i] > max_v : max_v = this.values[i]
+            i++
+        }
+
+        let blocks = Array[String]{ " ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" }
+        let height = inner.height
+        let x: uint = 0
+        i = start
+        while i < count && x < width {
+            let v = this.values[i]
+            let total_eighths = ((v / max_v) * (height * 8).to(f64) + 0.5).to(uint)
+            if v > 0.0 && total_eighths == 0 : total_eighths = 1
+            let row: uint = 0
+            while row < height {
+                let row_from_bottom = height - 1 - row
+                let row_base = row_from_bottom * 8
+                let sym = " "
+                if total_eighths > row_base {
+                    let rem = total_eighths - row_base
+                    sym = rem >= 8 ? "█" : blocks[rem]
+                }
+                buf.set_cell(inner.x + x, inner.y + row, sym, this.bar_style)
+                row++
+            }
+            x++
+            i++
+        }
+    }
+}
+
+// Custom horizontal latency distribution bar chart widget.
+class LatencyBarsWidget is tui.Widget {
+    hist: Histogram
+
+    + fn render(area: tui.Rect, buf: tui.Buffer) {
+        let blk = tui.Block {
+            title: " Latency Distribution "
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.bright_black())
+            title_style: tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+        }
+        blk.render(area, buf)
+        let inner = blk.inner(area)
+        if inner.is_empty() : return
+
+        let num_bars = inner.height
+        if num_bars > 10 : num_bars = 10
+        let bars = this.hist.distribution(num_bars)
+        if bars.length == 0 {
+            buf.set_string_clipped(inner.x, inner.y, inner.width, "Waiting for responses...", tui.Style.default().with_dim())
+            return
+        }
+
+        let max_c: uint = 1
+        each bars as b {
+            if b.count > max_c : max_c = b.count
+        }
+
+        let label_style = tui.Style.default().with_fg(tui.Color.white())
+        let count_style = tui.Style.default().with_fg(tui.Color.bright_black())
+        let bar_style = tui.Style.default().with_fg(tui.Color.cyan())
+
+        let row: uint = 0
+        each bars as b {
+            if row >= inner.height : break
+            let label = pad_left(format_duration_us(b.upper_us), 9) + " "
+            let count_str = "[" + pad_left(format_count(b.count), 7) + "] "
+            let prefix_len = label.bytes + count_str.bytes
+            buf.set_string_clipped(inner.x, inner.y + row, inner.width, label, label_style)
+            if inner.width > label.bytes {
+                buf.set_string_clipped(inner.x + label.bytes, inner.y + row, inner.width - label.bytes, count_str, count_style)
+            }
+            if inner.width > prefix_len {
+                let avail = inner.width - prefix_len
+                let filled = (b.count * avail) / max_c
+                if b.count > 0 && filled == 0 : filled = 1
+                let col: uint = 0
+                while col < filled {
+                    buf.set_cell(inner.x + prefix_len + col, inner.y + row, "█", bar_style)
+                    col++
+                }
+            }
+            row++
+        }
+    }
+}
+
++ class JoltApp is tui.App {
+    cfg: RunConfig
+    runner: ?LoadRunner
+    snap: Snapshot
+    rps_history: Array[f64] (.{})
+    prev_requests: uint (0)
+    prev_elapsed_us: uint (0)
+    current_rps: f64 (0.0)
+    stopped_early: bool (false)
+
+    + static fn new(cfg: RunConfig, runner: ?LoadRunner, initial: Snapshot) JoltApp {
+        return JoltApp {
+            cfg: cfg
+            runner: runner
+            snap: initial
+        }
+    }
+
+    + fn update(event: tui.Event) bool {
+        let key = event.as_key()
+        if isset(key) {
+            if key.is_char("q") || key.is_char("Q") || key.is_ctrl('c') {
+                this.stopped_early = true
+                let r = this.runner
+                if isset(r) : r.stop()
+                return false
+            }
+        }
+
+        let r = this.runner
+        if isset(r) {
+            let next = r.snapshot()
+            let dt_us = next.elapsed_us > this.prev_elapsed_us ? next.elapsed_us - this.prev_elapsed_us : 0
+            if dt_us >= 80_000 {
+                let dreq = next.stats.total_requests > this.prev_requests ? next.stats.total_requests - this.prev_requests : 0
+                this.current_rps = dreq.to(f64) / (dt_us.to(f64) / 1_000_000.0)
+                this.rps_history.append(this.current_rps)
+                if this.rps_history.length > 240 : this.rps_history.pop_first() _
+                this.prev_requests = next.stats.total_requests
+                this.prev_elapsed_us = next.elapsed_us
+            }
+            this.snap = next
+            if next.done : return false
+        }
+        return true
+    }
+
+    + fn view(frame: tui.Frame) {
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(5),
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(1)
+        }).split(frame.area)
+
+        this.render_header(frame, rows[0])
+        this.render_progress(frame, rows[1])
+        this.render_kpis(frame, rows[2])
+        this.render_middle(frame, rows[3])
+        this.render_footer(frame, rows[4])
+    }
+
+    fn render_header(frame: tui.Frame, area: tui.Rect) {
+        let proto = this.cfg.http2 ? "HTTP/2" : "HTTP/1.1"
+        let mode = this.cfg.max_requests > 0
+            ? format_count(this.cfg.max_requests) + " reqs"
+            : format_duration_sec(this.cfg.duration_ms.to(f64) / 1000.0)
+        let line = " " + this.cfg.method + " " + this.cfg.url + "  |  " + proto + "  |  " + this.cfg.connections + " conns / " + this.cfg.threads + " threads  |  " + mode
+        let p = tui.Paragraph {
+            text: line
+            wrap: false
+            style: tui.Style.default().with_fg(tui.Color.white()).with_bold()
+            block: tui.Block {
+                title: " jolt "
+                borders: .rounded
+                border_style: tui.Style.default().with_fg(tui.Color.cyan())
+                title_style: tui.Style.default().with_fg(tui.Color.bright_cyan()).with_bold()
+            }
+        }
+        frame.render(p, area)
+    }
+
+    fn render_progress(frame: tui.Frame, area: tui.Rect) {
+        let ratio: f64 = 0.0
+        let label = ""
+        if this.cfg.max_requests > 0 {
+            ratio = this.snap.stats.total_requests.to(f64) / this.cfg.max_requests.to(f64)
+            label = format_count(this.snap.stats.total_requests) + " / " + format_count(this.cfg.max_requests) + " reqs"
+        } else {
+            let total_s = this.cfg.duration_ms.to(f64) / 1000.0
+            let elapsed_s = this.snap.elapsed_sec()
+            ratio = total_s > 0.0 ? elapsed_s / total_s : 1.0
+            label = format_duration_sec(elapsed_s) + " / " + format_duration_sec(total_s)
+        }
+        if ratio > 1.0 : ratio = 1.0
+        if ratio < 0.0 : ratio = 0.0
+
+        let g = tui.Gauge {
+            ratio: ratio
+            label: label
+            gauge_style: tui.Style.default().with_fg(tui.Color.green())
+            block: tui.Block {
+                title: " Progress "
+                borders: .rounded
+                border_style: tui.Style.default().with_fg(tui.Color.bright_black())
+                title_style: tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+            }
+        }
+        frame.render(g, area)
+    }
+
+    fn render_kpis(frame: tui.Frame, area: tui.Rect) {
+        let st = this.snap.stats
+        let cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.fill(1),
+            tui.Constraint.fill(1),
+            tui.Constraint.fill(1),
+            tui.Constraint.fill(1)
+        }).split(area)
+
+        let rps_box = tui.Paragraph {
+            text: "Now: " + format_rps(this.current_rps) + "/s\nAvg: " + format_rps(this.snap.rps()) + "/s"
+            wrap: false
+            style: tui.Style.default().with_fg(tui.Color.bright_green()).with_bold()
+            block: kpi_block(" Throughput ")
+        }
+        frame.render(rps_box, cols[0])
+
+        let sr = st.success_rate()
+        let req_color = st.err_requests == 0 ? tui.Color.green() : tui.Color.yellow()
+        let req_box = tui.Paragraph {
+            text: "Total: " + format_count(st.total_requests) + "\nOK: %{sr:.1f}%  Err: " + format_count(st.err_requests)
+            wrap: false
+            style: tui.Style.default().with_fg(req_color)
+            block: kpi_block(" Requests ")
+        }
+        frame.render(req_box, cols[1])
+
+        let p50 = st.hist.count > 0 ? format_duration_us(st.hist.percentile(50.0)) : "-"
+        let p95 = st.hist.count > 0 ? format_duration_us(st.hist.percentile(95.0)) : "-"
+        let p99 = st.hist.count > 0 ? format_duration_us(st.hist.percentile(99.0)) : "-"
+        let lat_box = tui.Paragraph {
+            text: "p50: " + p50 + "  p95: " + p95 + "\np99: " + p99
+            wrap: false
+            style: tui.Style.default().with_fg(tui.Color.white())
+            block: kpi_block(" Latency ")
+        }
+        frame.render(lat_box, cols[2])
+
+        let data_box = tui.Paragraph {
+            text: "Read: " + format_bytes(st.bytes_read) + "\nRate: " + format_rate(this.snap.bytes_per_sec())
+            wrap: false
+            style: tui.Style.default().with_fg(tui.Color.cyan())
+            block: kpi_block(" Traffic ")
+        }
+        frame.render(data_box, cols[3])
+    }
+
+    fn render_middle(frame: tui.Frame, area: tui.Rect) {
+        let split = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fill(1),
+            tui.Constraint.fill(1)
+        }).split(area)
+
+        let spark = SparklineWidget {
+            values: this.rps_history
+            title: " Requests / sec (live) "
+            bar_style: tui.Style.default().with_fg(tui.Color.green())
+        }
+        frame.render(spark, split[0])
+
+        let bottom = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.fill(2),
+            tui.Constraint.fill(1)
+        }).split(split[1])
+
+        let hist_widget = LatencyBarsWidget { hist: this.snap.stats.hist }
+        frame.render(hist_widget, bottom[0])
+
+        let status_lines = ByteBuffer.new(256)
+        let statuses = this.snap.stats.sorted_statuses()
+        each statuses as entry {
+            status_lines.write("[" + entry.code + "] " + format_count(entry.count) + "\n")
+        }
+        let errs = this.snap.stats.sorted_errors()
+        if errs.length > 0 {
+            if statuses.length > 0 : status_lines.write("\n")
+            each errs as entry {
+                status_lines.write("ERR [" + format_count(entry.count) + "] " + entry.message + "\n")
+            }
+        }
+        let status_text = status_lines.length > 0 ? status_lines.to_string() : "Waiting..."
+        let status_panel = tui.Paragraph {
+            text: status_text
+            wrap: true
+            style: tui.Style.default().with_fg(tui.Color.white())
+            block: kpi_block(" Status & Errors ")
+        }
+        frame.render(status_panel, bottom[1])
+    }
+
+    fn render_footer(frame: tui.Frame, area: tui.Rect) {
+        let footer = tui.Paragraph {
+            text: " Press q or Ctrl+C to stop early and print final summary"
+            wrap: false
+            style: tui.Style.default().with_fg(tui.Color.bright_black())
+        }
+        frame.render(footer, area)
+    }
+}
+
+fn kpi_block(title: String) tui.Block {
+    return tui.Block {
+        title: title
+        borders: .rounded
+        border_style: tui.Style.default().with_fg(tui.Color.bright_black())
+        title_style: tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+    }
+}
+
++ fn run_live_tui(cfg: RunConfig, runner: LoadRunner) !tui.TuiError {
+    let term = tui.Terminal.stdio()
+    let app = JoltApp.new(cfg, runner, runner.snapshot())
+    let opts = tui.AppOptions {
+        tick_ms: 100
+        manage_terminal: true
+        mouse: false
+    }
+    tui.run_app(term, app, opts) !>
+}

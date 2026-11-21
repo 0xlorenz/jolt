@@ -1,0 +1,250 @@
+
+use valk.http
+use valk.io
+use valk.time
+use valk.thread
+
+class CountingWriter is io.Writer {
+    count: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.count += data.length
+        return data.length
+    }
+}
+
+// Immutable per-thread worker configuration safe to share across OS threads.
+class ThreadJob $atomic {
+    url: String
+    method: String
+    body: String
+    header_names: Array[String]
+    header_values: Array[String]
+    conns: uint
+    duration_ms: uint
+    max_requests: uint
+    timeout_ms: uint
+    rate_limit: f64
+    http2: bool
+    keep_alive: bool
+    follow_redirects: bool
+    insecure: bool
+    shared: SharedRun
+}
+
+class ThreadLocalState {
+    stats: RunStats
+    active: uint (0)
+    last_flush_ms: uint
+    next_slot_us: uint
+    interval_us: uint
+}
+
++ class LoadRunner {
+    + shared: SharedRun
+    threads: Array[thread.Thread[void]]
+
+    + static fn start(cfg: RunConfig) LoadRunner !InitError {
+        let num_threads = cfg.threads
+        if num_threads == 0 : num_threads = 1
+        if cfg.connections < num_threads : num_threads = cfg.connections
+        if num_threads == 0 : num_threads = 1
+
+        let shared = SharedRun.new(num_threads) !>
+        let h_names = Array[String]{}
+        let h_values = Array[String]{}
+        each cfg.headers as pair {
+            h_names.append(pair.name)
+            h_values.append(pair.value)
+        }
+
+        let threads = Array[thread.Thread[void]]{}
+        let base_conns = cfg.connections / num_threads
+        let extra_conns = cfg.connections % num_threads
+        let per_thread_rate = cfg.rate_limit > 0.0 ? cfg.rate_limit / num_threads.to(f64) : 0.0
+
+        let i: uint = 0
+        while i < num_threads {
+            let tc = base_conns + (i < extra_conns ? 1 : 0)
+            let job = ThreadJob {
+                url: cfg.url
+                method: cfg.method
+                body: cfg.body
+                header_names: clone h_names
+                header_values: clone h_values
+                conns: tc
+                duration_ms: cfg.duration_ms
+                max_requests: cfg.max_requests
+                timeout_ms: cfg.timeout_ms
+                rate_limit: per_thread_rate
+                http2: cfg.http2
+                keep_alive: cfg.keep_alive
+                follow_redirects: cfg.follow_redirects
+                insecure: cfg.insecure
+                shared: shared
+            }
+            let th = thread.Thread[void].start(fn() {
+                run_worker_thread(job)
+            }) ! throw .init
+            threads.append(th)
+            i++
+        }
+
+        return LoadRunner {
+            shared: shared
+            threads: threads
+        }
+    }
+
+    + fn stop() {
+        atomic_store(this.shared.stop, true)
+    }
+
+    + fn is_done() bool {
+        return this.shared.is_done()
+    }
+
+    + fn snapshot() Snapshot {
+        return this.shared.snapshot()
+    }
+
+    + fn wait() Snapshot {
+        each this.threads as th {
+            th.await()
+        }
+        return this.shared.snapshot()
+    }
+}
+
+fn build_worker_headers(job: ThreadJob) ?http.Headers {
+    if job.header_names.length == 0 && job.keep_alive : return null
+    let hh = http.Headers.new()
+    let i: uint = 0
+    while i < job.header_names.length {
+        hh.append(job.header_names[i], job.header_values[i])
+        i++
+    }
+    if !job.keep_alive && !hh.has("connection") {
+        hh.set("Connection", "close")
+    }
+    return hh
+}
+
+fn run_worker_thread(job: ThreadJob) {
+    let client = http.Client.new()
+    client.http2 = job.http2
+    client.max_idle_per_host = job.keep_alive ? job.conns : 0
+    defer client.close()
+
+    let headers = build_worker_headers(job)
+    let deadline_ms: uint = job.max_requests == 0 ? time.mono_ms() + job.duration_ms : 0
+    let interval_us: uint = job.rate_limit > 0.0 ? (1_000_000.0 / job.rate_limit).to(uint) : 0
+    if job.rate_limit > 0.0 && interval_us == 0 : interval_us = 1
+
+    let local_state = ThreadLocalState {
+        stats: RunStats.new()
+        last_flush_ms: time.mono_ms()
+        next_slot_us: time.mono_us()
+        interval_us: interval_us
+    }
+
+    let i: uint = 0
+    while i < job.conns {
+        local_state.active++
+        co run_worker_coro(job, client, headers, deadline_ms, local_state)
+        i++
+    }
+
+    // Periodic flusher keeps live TUI metrics smooth even when requests are slow
+    while local_state.active > 0 {
+        let now_ms = time.mono_ms()
+        if deadline_ms > 0 && now_ms >= deadline_ms {
+            atomic_store(job.shared.stop, true)
+        }
+        job.shared.flush_delta(local_state.stats)
+        local_state.last_flush_ms = now_ms
+        time.sleep_ms(50)
+    }
+
+    job.shared.flush_delta(local_state.stats)
+
+    let finished = atomic(job.shared.done_threads + 1) + 1
+    if finished >= job.shared.total_threads {
+        atomic_store(job.shared.finished_us, time.mono_us())
+    }
+}
+
+fn run_worker_coro(
+    job: ThreadJob,
+    client: http.Client,
+    headers: ?http.Headers,
+    deadline_ms: uint,
+    state: ThreadLocalState
+) {
+    atomic(job.shared.active_conns + 1)
+    defer {
+        atomic(job.shared.active_conns - 1)
+        state.active--
+    }
+
+    let counter = CountingWriter {}
+    let opts = http.Options {
+        body: job.body
+        headers: headers
+        output: counter
+        follow_redirects: job.follow_redirects
+        verify_tls_cert: !job.insecure
+        timeout_ms: job.timeout_ms
+        connect_timeout_ms: job.timeout_ms < 5000 ? job.timeout_ms : 5000
+        read_timeout_ms: job.timeout_ms
+        write_timeout_ms: job.timeout_ms
+        http2: job.http2
+        decompress: false
+    }
+
+    while true {
+        if atomic_load(job.shared.stop) : break
+        if deadline_ms > 0 && time.mono_ms() >= deadline_ms : break
+        if !job.shared.claim_request(job.max_requests) : break
+
+        // Smooth rate limiting across coroutines in this thread
+        if state.interval_us > 0 {
+            let slot = state.next_slot_us
+            state.next_slot_us = slot + state.interval_us
+            let now_us = time.mono_us()
+            if slot > now_us {
+                let wait_us = slot - now_us
+                let wait_ms = (wait_us + 999) / 1000
+                if deadline_ms > 0 {
+                    let now_ms = time.mono_ms()
+                    if now_ms >= deadline_ms : break
+                    let rem = deadline_ms - now_ms
+                    if wait_ms > rem : wait_ms = rem
+                }
+                time.sleep_ms(wait_ms)
+                if atomic_load(job.shared.stop) : break
+                if deadline_ms > 0 && time.mono_ms() >= deadline_ms : break
+            }
+        }
+
+        counter.count = 0
+        let t0 = time.mono_us()
+        let resp = client.request(job.method, job.url, opts) ! {
+            let dt = time.mono_us() - t0
+            state.stats.record_error(describe_http_error(E), dt)
+            maybe_flush(job.shared, state)
+            continue
+        }
+        let dt = time.mono_us() - t0
+        state.stats.record_response(resp.status, dt, counter.count)
+        maybe_flush(job.shared, state)
+    }
+}
+
+fn maybe_flush(shared: SharedRun, state: ThreadLocalState) {
+    let now_ms = time.mono_ms()
+    if now_ms - state.last_flush_ms >= 80 {
+        shared.flush_delta(state.stats)
+        state.last_flush_ms = now_ms
+    }
+}

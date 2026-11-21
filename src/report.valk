@@ -1,0 +1,148 @@
+
+use valk.json
+
+fn style_header(text: String, color: bool) String {
+    return color ? text.ansi.cyan(true) : text
+}
+
+fn style_dim(text: String, color: bool) String {
+    return color ? "\x1b[2m" + text + "\x1b[0m" : text
+}
+
+fn style_ok(text: String, color: bool) String {
+    return color ? text.ansi.green(true) : text
+}
+
+fn style_warn(text: String, color: bool) String {
+    return color ? text.ansi.yellow(true) : text
+}
+
+fn style_err(text: String, color: bool) String {
+    return color ? text.ansi.red(true) : text
+}
+
+fn status_color(code: uint, text: String, color: bool) String {
+    if !color : return text
+    if code >= 200 && code < 300 : return text.ansi.green()
+    if code >= 300 && code < 400 : return text.ansi.cyan()
+    if code >= 400 && code < 500 : return text.ansi.yellow()
+    return text.ansi.red()
+}
+
++ fn render_text_report(cfg: RunConfig, snap: Snapshot, color: bool) String {
+    let out = ByteBuffer.new(2048)
+    let st = snap.stats
+    let elapsed_s = snap.elapsed_sec()
+    let rps = snap.rps()
+    let bps = snap.bytes_per_sec()
+    let avg_size: uint = st.total_requests > 0 ? st.bytes_read / st.total_requests : 0
+    let proto = cfg.http2 ? "HTTP/2" : "HTTP/1.1"
+
+    out.write("\n")
+    out.write(style_header("jolt", color) + " " + cfg.method + " " + cfg.url + " " + style_dim("(" + proto + ", " + cfg.connections + " conns, " + cfg.threads + " threads)", color) + "\n\n")
+
+    out.write(style_header("Summary:", color) + "\n")
+    let sr = st.success_rate()
+    let sr_text = "%{sr:.2f}%"
+    let sr_styled = st.err_requests == 0 ? style_ok(sr_text, color) : (sr >= 95.0 ? style_warn(sr_text, color) : style_err(sr_text, color))
+    out.write("  Success rate:   " + sr_styled + " (" + format_count(st.ok_requests) + "/" + format_count(st.total_requests) + ")\n")
+    out.write("  Total time:     " + format_duration_sec(elapsed_s) + "\n")
+    out.write("  Requests/sec:   " + style_ok(format_rps(rps), color) + "\n")
+    out.write("  Total data:     " + format_bytes(st.bytes_read) + " (" + format_bytes(avg_size) + "/req)\n")
+    out.write("  Transfer rate:  " + format_rate(bps) + "\n")
+
+    if st.hist.count > 0 {
+        out.write("\n" + style_header("Latency:", color) + "\n")
+        out.write("  Fastest:  " + pad_left(format_duration_us(st.hist.min_us), 10))
+        out.write("    p50:   " + pad_left(format_duration_us(st.hist.percentile(50.0)), 10))
+        out.write("    p95:   " + pad_left(format_duration_us(st.hist.percentile(95.0)), 10) + "\n")
+        out.write("  Average:  " + pad_left(format_duration_us(st.hist.mean_us().to(uint)), 10))
+        out.write("    p75:   " + pad_left(format_duration_us(st.hist.percentile(75.0)), 10))
+        out.write("    p99:   " + pad_left(format_duration_us(st.hist.percentile(99.0)), 10) + "\n")
+        out.write("  Slowest:  " + pad_left(format_duration_us(st.hist.max_us), 10))
+        out.write("    p90:   " + pad_left(format_duration_us(st.hist.percentile(90.0)), 10))
+        out.write("    p99.9: " + pad_left(format_duration_us(st.hist.percentile(99.9)), 10) + "\n")
+
+        let bars = st.hist.distribution(8)
+        if bars.length > 0 {
+            let max_c: uint = 1
+            each bars as b {
+                if b.count > max_c : max_c = b.count
+            }
+            out.write("\n" + style_header("Response time histogram:", color) + "\n")
+            each bars as b {
+                let filled = (b.count * 32) / max_c
+                let bar = filled > 0 ? "■".repeat(filled) : ""
+                let label = pad_left(format_duration_us(b.upper_us), 10)
+                let cnt = pad_left(format_count(b.count), 9)
+                out.write("  " + label + " [" + cnt + "] " + (color ? bar.ansi.cyan() : bar) + "\n")
+            }
+        }
+    }
+
+    let statuses = st.sorted_statuses()
+    if statuses.length > 0 {
+        out.write("\n" + style_header("Status codes:", color) + "\n")
+        each statuses as entry {
+            let tag = "[" + entry.code + "]"
+            out.write("  " + status_color(entry.code, tag, color) + " " + format_count(entry.count) + " responses\n")
+        }
+    }
+
+    let errs = st.sorted_errors()
+    if errs.length > 0 {
+        out.write("\n" + style_err("Errors:", color) + "\n")
+        each errs as entry {
+            out.write("  [" + format_count(entry.count) + "] " + entry.message + "\n")
+        }
+    }
+
+    return out.to_string()
+}
+
++ fn render_json_report(cfg: RunConfig, snap: Snapshot) String {
+    let st = snap.stats
+    let root = json.new_object()
+    root.set("url", cfg.url)
+    root.set("method", cfg.method)
+    root.set("protocol", cfg.http2 ? "h2" : "http/1.1")
+    root.set("connections", cfg.connections)
+    root.set("threads", cfg.threads)
+
+    let summary = json.new_object()
+    summary.set("total_requests", st.total_requests)
+    summary.set("ok_requests", st.ok_requests)
+    summary.set("error_requests", st.err_requests)
+    summary.set("success_rate", st.success_rate())
+    summary.set("elapsed_sec", snap.elapsed_sec())
+    summary.set("requests_per_sec", snap.rps())
+    summary.set("bytes_read", st.bytes_read)
+    summary.set("bytes_per_sec", snap.bytes_per_sec())
+    root.set("summary", summary)
+
+    let latency = json.new_object()
+    latency.set("min_us", st.hist.min_us)
+    latency.set("mean_us", st.hist.mean_us())
+    latency.set("max_us", st.hist.max_us)
+    latency.set("p50_us", st.hist.percentile(50.0))
+    latency.set("p75_us", st.hist.percentile(75.0))
+    latency.set("p90_us", st.hist.percentile(90.0))
+    latency.set("p95_us", st.hist.percentile(95.0))
+    latency.set("p99_us", st.hist.percentile(99.0))
+    latency.set("p999_us", st.hist.percentile(99.9))
+    root.set("latency", latency)
+
+    let status_obj = json.new_object()
+    each st.sorted_statuses() as entry {
+        status_obj.set(entry.code.to_string(), entry.count)
+    }
+    root.set("status_codes", status_obj)
+
+    let err_obj = json.new_object()
+    each st.sorted_errors() as entry {
+        err_obj.set(entry.message, entry.count)
+    }
+    root.set("errors", err_obj)
+
+    return json.encode(root, true) + "\n"
+}

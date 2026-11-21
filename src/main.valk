@@ -1,0 +1,158 @@
+
+use valk.core
+use valk.fs
+use valk.ansi
+use valk.time
+use valk.signal
+use cli
+use tui
+
+value JOLT_VERSION ("0.1.0")
+
++ fn build_cli() cli.App {
+    let app = cli.App.new("jolt", "Fast HTTP/1.1 & HTTP/2 load tester with a live TUI", JOLT_VERSION)
+    let root = app.root
+
+    root.argument("url", "Target URL (http:// or https://)", true)
+
+    root.option("connections", "c", "Concurrent workers", "50", "num")
+    root.option("duration", "d", "Test duration (e.g. 500ms, 10s, 1m)", "10s", "dur")
+    root.option("requests", "n", "Total requests instead of duration (0 = use duration)", "0", "num")
+    root.option("threads", "t", "Worker OS threads (0 = auto)", "0", "num")
+    root.option("method", "m", "HTTP request method", "GET", "method")
+    root.option("header", "H", "Custom header in 'Name: Value' format (repeatable)", "", "header", "", false, true)
+    root.option("body", "b", "Request body string", "", "data")
+    root.option("body-file", "B", "Read request body from a file", "", "path")
+    root.option("rate", "r", "Target rate limit in requests/sec (0 = unlimited)", "0", "rps")
+    root.option("timeout", "", "Per-request timeout (e.g. 5s, 10s)", "10s", "dur")
+
+    root.flag("http2", "", "Use HTTP/2 (ALPN h2 on HTTPS, h2c on HTTP)")
+    root.flag("no-keepalive", "", "Disable HTTP keep-alive connection reuse")
+    root.flag("no-redirects", "", "Do not follow 3xx redirects")
+    root.flag("insecure", "k", "Skip TLS certificate verification")
+    root.flag("no-tui", "", "Disable live TUI dashboard")
+    root.flag("json", "", "Output final report as JSON (implies --no-tui)")
+
+    root.on_run(fn(ctx: cli.Context) i32 !cli.Error {
+        let cfg = config_from_cli(ctx) ! throw .invalid_value(E.message, ctx.command.path())
+        return execute_run(cfg)
+    })
+
+    return app
+}
+
++ fn config_from_cli(ctx: cli.Context) RunConfig !ConfigError {
+    let url = validate_url(ctx.arg("url")) !>
+
+    let conns_i = ctx.int("connections", 50) ! throw .invalid_option("--connections must be a positive integer")
+    if conns_i < 1 : throw .invalid_option("--connections must be at least 1")
+
+    let reqs_i = ctx.int("requests", 0) ! throw .invalid_option("--requests must be a non-negative integer")
+    if reqs_i < 0 : throw .invalid_option("--requests cannot be negative")
+
+    let threads_i = ctx.int("threads", 0) ! throw .invalid_option("--threads must be a non-negative integer")
+    if threads_i < 0 : throw .invalid_option("--threads cannot be negative")
+
+    let rate = ctx.float("rate", 0.0) ! throw .invalid_option("--rate must be a non-negative number")
+    if rate < 0.0 : throw .invalid_option("--rate cannot be negative")
+
+    let duration_ms = parse_duration_ms(ctx.value("duration")) !>
+    let timeout_ms = parse_duration_ms(ctx.value("timeout")) !>
+
+    let method = ctx.value("method").trim().upper()
+    if method.is_empty() : throw .invalid_option("--method cannot be empty")
+
+    let headers = Array[HeaderPair]{}
+    each ctx.values("header") as raw {
+        headers.append(parse_header(raw) !>)
+    }
+
+    let body = ctx.value("body")
+    let body_file = ctx.value("body-file")
+    if !body_file.is_empty() {
+        body = fs.read(body_file) ! throw .file_read("Could not read body file '" + body_file + "': " + E.to_string())
+    }
+
+    let num_threads: uint = threads_i.to(uint)
+    if num_threads == 0 {
+        let cpus = core.cpu_thread_count()
+        if cpus == 0 : cpus = 1
+        num_threads = cpus > 8 ? 8 : cpus
+    }
+    let conns: uint = conns_i.to(uint)
+    if num_threads > conns : num_threads = conns
+
+    let json_out = ctx.flag("json")
+    let use_tui = !json_out && !ctx.flag("no-tui")
+
+    return RunConfig {
+        url: url
+        method: method
+        connections: conns
+        threads: num_threads
+        duration_ms: duration_ms
+        max_requests: reqs_i.to(uint)
+        timeout_ms: timeout_ms
+        rate_limit: rate
+        headers: headers
+        body: body
+        http2: ctx.flag("http2")
+        keep_alive: !ctx.flag("no-keepalive")
+        follow_redirects: !ctx.flag("no-redirects")
+        insecure: ctx.flag("insecure")
+        use_tui: use_tui
+        json_output: json_out
+    }
+}
+
+fn should_use_color() bool {
+    let no_color = core.getenv("NO_COLOR") !? ""
+    if !no_color.is_empty() : return false
+    return ansi.supported()
+}
+
+fn execute_run(cfg: RunConfig) i32 {
+    let runner = LoadRunner.start(cfg) ! {
+        println("jolt error: failed to start workers (" + E.to_string() + ")")
+        return 1
+    }
+
+    let can_tui = cfg.use_tui && tui.AnsiBackend.new().is_tty()
+    if can_tui {
+        run_live_tui(cfg, runner) ! {
+            // Fall back to headless wait if terminal setup fails
+            wait_headless(runner)
+        }
+    } else {
+        let shared = runner.shared
+        signal.on(.interrupt, fn() {
+            atomic_store(shared.stop, true)
+        }) _
+        if !cfg.json_output {
+            let mode = cfg.max_requests > 0
+                ? format_count(cfg.max_requests) + " requests"
+                : format_duration_sec(cfg.duration_ms.to(f64) / 1000.0)
+            println("Running " + mode + " @ " + cfg.url + " (" + cfg.connections + " conns, " + cfg.threads + " threads)...")
+        }
+        wait_headless(runner)
+    }
+
+    let final_snap = runner.wait()
+    if cfg.json_output {
+        print(render_json_report(cfg, final_snap))
+    } else {
+        print(render_text_report(cfg, final_snap, should_use_color()))
+    }
+    return 0
+}
+
+fn wait_headless(runner: LoadRunner) {
+    while !runner.is_done() {
+        time.sleep_ms(50)
+    }
+}
+
+fn main(args: Array[String]) {
+    let app = build_cli()
+    exit(app.run(args))
+}

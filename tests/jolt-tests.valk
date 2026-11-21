@@ -1,0 +1,308 @@
+
+use jolt
+use tui
+use valk.http
+use valk.json
+use valk.time
+
+@ignore_access
+
+test "Duration parsing handles ms, s, m, h, and bare seconds" {
+    assert((jolt.parse_duration_ms("500ms") !? 0) == 500)
+    assert((jolt.parse_duration_ms("10s") !? 0) == 10_000)
+    assert((jolt.parse_duration_ms("1.5s") !? 0) == 1_500)
+    assert((jolt.parse_duration_ms("2m") !? 0) == 120_000)
+    assert((jolt.parse_duration_ms("1h") !? 0) == 3_600_000)
+    assert((jolt.parse_duration_ms("5") !? 0) == 5_000)
+
+    let bad = jolt.parse_duration_ms("") ! {
+        assert(E is .invalid_duration)
+        return
+    }
+    assert(bad == 0 && false)
+}
+
+test "Duration parsing rejects zero and negative values" {
+    let failed_zero = false
+    jolt.parse_duration_ms("0s") ! { failed_zero = E is .invalid_duration }
+    assert(failed_zero)
+
+    let failed_neg = false
+    jolt.parse_duration_ms("-5s") ! { failed_neg = E is .invalid_duration }
+    assert(failed_neg)
+
+    let failed_text = false
+    jolt.parse_duration_ms("abc") ! { failed_text = E is .invalid_duration }
+    assert(failed_text)
+}
+
+test "Formatting helpers produce readable durations, bytes, and counts" {
+    assert(jolt.format_duration_us(84) == "84 µs")
+    assert(jolt.format_duration_us(1_500) == "1.50 ms")
+    assert(jolt.format_duration_us(42_500) == "42.5 ms")
+    assert(jolt.format_duration_us(1_250_000) == "1.25 s")
+
+    assert(jolt.format_bytes(512) == "512 B")
+    assert(jolt.format_bytes(2048) == "2.00 KB")
+    assert(jolt.format_bytes(3 * 1024 * 1024) == "3.00 MB")
+
+    assert(jolt.format_count(42) == "42")
+    assert(jolt.format_count(1_234) == "1,234")
+    assert(jolt.format_count(24_988) == "24,988")
+    assert(jolt.format_count(123_456) == "123,456")
+    assert(jolt.format_count(1_234_567) == "1,234,567")
+    assert(jolt.format_rps(1234.5) == "1,234.5")
+    assert(jolt.format_rps(42.3) == "42.3")
+}
+
+test "Header and URL validation" {
+    let h = jolt.parse_header("Authorization: Bearer tok:123") ! panic("valid header")
+    assert(h.name == "Authorization")
+    assert(h.value == "Bearer tok:123")
+
+    let bad_h = false
+    jolt.parse_header("NoColonHeader") ! { bad_h = E is .invalid_header }
+    assert(bad_h)
+
+    let ok_url = jolt.validate_url("https://example.com:8443/api") ! panic("valid url")
+    assert(ok_url == "https://example.com:8443/api")
+
+    let bad_scheme = false
+    jolt.validate_url("ftp://example.com/file") ! { bad_scheme = E is .invalid_url }
+    assert(bad_scheme)
+}
+
+test "Histogram tracks exact min/max/mean and accurate percentiles" {
+    let h = jolt.Histogram.new()
+    let i: uint = 1
+    while i <= 1000 {
+        h.record(i * 10) // 10 us .. 10,000 us
+        i++
+    }
+    assert(h.count == 1000)
+    assert(h.min_us == 10)
+    assert(h.max_us == 10_000)
+    assert(h.mean_us() == 5005.0)
+
+    let p50 = h.percentile(50.0)
+    let p95 = h.percentile(95.0)
+    let p99 = h.percentile(99.0)
+    assert(p50 >= 4900 && p50 <= 5100)
+    assert(p95 >= 9300 && p95 <= 9700)
+    assert(p99 >= 9700 && p99 <= 10_000)
+
+    let dist = h.distribution(10)
+    assert(dist.length == 10)
+    let total: uint = 0
+    each dist as b : total += b.count
+    assert(total == 1000)
+}
+
+test "Histogram merge combines two worker histograms cleanly" {
+    let a = jolt.Histogram.new()
+    let b = jolt.Histogram.new()
+    a.record(50)
+    a.record(100)
+    b.record(20)
+    b.record(5000)
+
+    a.merge(b)
+    assert(a.count == 4)
+    assert(a.min_us == 20)
+    assert(a.max_us == 5000)
+    assert(a.sum_us == 5170)
+}
+
+test "Text and JSON reports include summary, latency, statuses, and errors" {
+    let cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:8080/health"
+        method: "GET"
+        connections: 10
+        threads: 2
+    }
+    let st = jolt.RunStats.new()
+    st.record_response(200, 1200, 128)
+    st.record_response(200, 2400, 128)
+    st.record_response(500, 5000, 64)
+    st.record_error("timeout", 10_000)
+
+    let snap = jolt.Snapshot {
+        stats: st
+        elapsed_us: 1_000_000
+        active_connections: 0
+        done: true
+    }
+
+    let text = jolt.render_text_report(cfg, snap, false)
+    assert(text.contains("jolt GET http://127.0.0.1:8080/health"))
+    assert(text.contains("Success rate:"))
+    assert(text.contains("[200] 2 responses"))
+    assert(text.contains("[500] 1 responses"))
+    assert(text.contains("[1] timeout"))
+
+    let raw_json = jolt.render_json_report(cfg, snap)
+    let parsed = json.decode(raw_json) ! panic("report json should decode")
+    assert(parsed.get("method").string == "GET")
+    assert((parsed.get("summary").get("total_requests").int_value() !? 0) == 4)
+    assert((parsed.get("summary").get("ok_requests").int_value() !? 0) == 2)
+    assert((parsed.get("status_codes").get("200").int_value() !? 0) == 2)
+    assert((parsed.get("errors").get("timeout").int_value() !? 0) == 1)
+}
+
+test "Headless TUI renders dashboard and stops on q" {
+    let cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:8080/api"
+        method: "GET"
+        connections: 25
+        threads: 2
+        duration_ms: 5000
+    }
+    let st = jolt.RunStats.new()
+    st.record_response(200, 800, 512)
+    st.record_response(200, 1600, 512)
+    let snap = jolt.Snapshot {
+        stats: st
+        elapsed_us: 1_000_000
+        active_connections: 25
+        done: false
+    }
+
+    let app = jolt.JoltApp.new(cfg, null, snap)
+    app.rps_history.append(1200.0)
+    app.rps_history.append(2400.0)
+    app.current_rps = 2400.0
+
+    let backend = tui.TestBackend.new(90, 26)
+    let term = tui.Terminal.new(backend)
+    term.draw(fn(frame: tui.Frame) {
+        app.view(frame)
+    }) ! panic(E.message)
+
+    let all_rows = ByteBuffer.new(2048)
+    let y: uint = 0
+    while y < 26 {
+        all_rows.write(term.buffer.row_text(y))
+        all_rows.write("\n")
+        y++
+    }
+    let screen = all_rows.to_string()
+    assert(screen.contains("jolt"))
+    assert(screen.contains("http://127.0.0.1:8080/api"))
+    assert(screen.contains("Throughput"))
+    assert(screen.contains("Latency Distribution"))
+    assert(screen.contains("[200] 2"))
+
+    let keep_running = app.update(tui.KeyEvent.char("q"))
+    assert(!keep_running)
+    assert(app.stopped_early)
+}
+
+synctest "End-to-end HTTP/1.1 load test against local server" {
+    let srv = http.Server.new("127.0.0.1", 18741, fn(req: http.Request) http.Response {
+        if req.path == "/echo" {
+            let tag = req.header("x-jolt-test") !? ""
+            return http.Response.text(tag + ":" + req.body, 200)
+        }
+        if req.path == "/fail" {
+            return http.Response.text("boom", 500)
+        }
+        return http.Response.text("hello from server", 200)
+    })
+    srv.show_info = false
+
+    let running = co srv.start(1)
+    time.sleep_ms(80)
+
+    // 1. Fixed request count GET test across 2 threads / 8 connections
+    let cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:18741/ok"
+        method: "GET"
+        connections: 8
+        threads: 2
+        max_requests: 40
+        timeout_ms: 5000
+    }
+    let runner = jolt.LoadRunner.start(cfg) ! panic("start runner")
+    let snap = runner.wait()
+    assert(snap.done)
+    assert(snap.stats.total_requests == 40)
+    assert(snap.stats.ok_requests == 40)
+    assert(snap.stats.err_requests == 0)
+    assert(snap.stats.bytes_read == 40 * "hello from server".bytes)
+    assert((snap.stats.status_counts.get("200") !? 0) == 40)
+
+    // 2. POST with custom header and body
+    let post_cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:18741/echo"
+        method: "POST"
+        connections: 4
+        threads: 1
+        max_requests: 12
+        headers: Array[jolt.HeaderPair]{ jolt.HeaderPair { name: "X-Jolt-Test", value: "ok" } }
+        body: "payload"
+        timeout_ms: 5000
+    }
+    let post_runner = jolt.LoadRunner.start(post_cfg) ! panic("start post runner")
+    let post_snap = post_runner.wait()
+    assert(post_snap.stats.total_requests == 12)
+    assert(post_snap.stats.ok_requests == 12)
+    assert(post_snap.stats.bytes_read == 12 * "ok:payload".bytes)
+
+    // 3. 500 responses counted as non-ok with status 500
+    let fail_cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:18741/fail"
+        method: "GET"
+        connections: 2
+        threads: 1
+        max_requests: 6
+        timeout_ms: 5000
+    }
+    let fail_runner = jolt.LoadRunner.start(fail_cfg) ! panic("start fail runner")
+    let fail_snap = fail_runner.wait()
+    assert(fail_snap.stats.total_requests == 6)
+    assert(fail_snap.stats.ok_requests == 0)
+    assert(fail_snap.stats.err_requests == 6)
+    assert((fail_snap.stats.status_counts.get("500") !? 0) == 6)
+
+    srv.shutdown()
+    await running _
+}
+
+synctest "End-to-end HTTP/2 (h2c) load test against local server" {
+    let srv = http.Server.new("127.0.0.1", 18742, fn(req: http.Request) http.Response {
+        return http.Response.text("h2-ok", 200)
+    })
+    srv.http2 = true
+    srv.show_info = false
+
+    let running = co srv.start(1)
+    time.sleep_ms(80)
+
+    let cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:18742/"
+        method: "GET"
+        connections: 6
+        threads: 2
+        max_requests: 24
+        http2: true
+        timeout_ms: 5000
+    }
+    let runner = jolt.LoadRunner.start(cfg) ! panic("start h2 runner")
+    let snap = runner.wait()
+    assert(snap.stats.total_requests == 24)
+    assert(snap.stats.ok_requests == 24)
+    assert(snap.stats.bytes_read == 24 * "h2-ok".bytes)
+
+    srv.shutdown()
+    await running _
+}
+
+bench "Histogram record" {
+    let h = jolt.Histogram.new()
+    let v: uint = 1
+    while b.loop() {
+        h.record(v)
+        v = (v * 1103515245 + 12345) & 0xFFFFF
+    }
+    b.keep(h.count)
+}

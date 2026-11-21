@@ -1,0 +1,11 @@
+{
+    "src": ".",
+    "dependencies": {
+        "jolt": {
+            "src": "../"
+        },
+        "tui": {
+            "src": "../vendor/github-ctxcode-valk-tui/0.2.0"
+        }
+    }
+}
