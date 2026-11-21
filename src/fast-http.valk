@@ -1,0 +1,523 @@
+
+use valk.net
+use valk.io
+use valk.url
+use valk.mem
+
+value FAST_BUF_SIZE (16384)
+value FAST_MAX_HEADER_SIZE (65536)
+
++ union FastHttpError {
+    connect
+    invalid_host
+    ssl
+    timeout
+    closed
+    invalid_response
+    response_too_large
+    io(io.IoError)
+
+    + fn label() String {
+        return match this : String {
+            .connect => "connection failed"
+            .invalid_host => "dns lookup failed"
+            .ssl => "tls error"
+            .timeout => "timeout"
+            .closed => "connection closed"
+            .invalid_response => "invalid response"
+            .response_too_large => "response too large"
+            .io(e) => match e : String {
+                .timeout => "timeout"
+                .closed => "connection closed"
+                .read => "read error"
+                .write => "write error"
+                default => "io: " + e.to_string()
+            }
+        }
+    }
+}
+
++ class FastTarget {
+    + is_https: bool
+    + host: String
+    + port: u16
+    + request_bytes: String
+    + is_head: bool
+    + keep_alive: bool
+}
+
++ struct FastResponse {
+    + status: u16
+    + body_bytes: uint
+    + has_location: bool
+}
+
++ fn build_fast_target(
+    raw_url: String,
+    method: String,
+    header_names: Array[String],
+    header_values: Array[String],
+    body: String,
+    keep_alive: bool
+) FastTarget {
+    let u = url.parse(raw_url)
+    let is_https = u.scheme.lower() == "https"
+    let port: u16 = is_https ? 443 : 80
+    let p = u.port
+    if isset(p) && p > 0 && p <= 65535 : port = p.to(u16)
+
+    let path = u.path.is_empty() ? "/" : u.path
+    if !u.query.is_empty() : path = path + "?" + u.query
+
+    let has_host = false
+    let has_ua = false
+    let has_conn = false
+    let has_cl = false
+    each header_names as name {
+        let lower = name.lower()
+        if lower == "host" : has_host = true
+        else if lower == "user-agent" : has_ua = true
+        else if lower == "connection" : has_conn = true
+        else if lower == "content-length" : has_cl = true
+    }
+
+    let req = ByteBuffer.new(256 + body.bytes)
+    req.write(method)
+    req.write(" ")
+    req.write(path)
+    req.write(" HTTP/1.1\r\n")
+
+    if !has_host {
+        req.write("Host: ")
+        req.write(u.host)
+        if (!is_https && port != 80) || (is_https && port != 443) {
+            req.write(":")
+            req.write(port.to_string())
+        }
+        req.write("\r\n")
+    }
+    if !has_ua {
+        req.write("User-Agent: jolt/" + JOLT_VERSION + "\r\n")
+    }
+    if !has_conn && !keep_alive {
+        req.write("Connection: close\r\n")
+    }
+    if !has_cl && body.bytes > 0 {
+        req.write("Content-Length: ")
+        req.write(body.bytes.to_string())
+        req.write("\r\n")
+    }
+    let i: uint = 0
+    while i < header_names.length {
+        req.write(header_names[i])
+        req.write(": ")
+        req.write(header_values[i])
+        req.write("\r\n")
+        i++
+    }
+    req.write("\r\n")
+    if body.bytes > 0 : req.write(body)
+
+    return FastTarget {
+        is_https: is_https
+        host: u.host
+        port: port
+        request_bytes: req.to_string()
+        is_head: method == "HEAD"
+        keep_alive: keep_alive
+    }
+}
+
+// Persistent per-coroutine HTTP/1.1 client with a single reusable read buffer (zero per-request allocations).
++ class FastHttp1Conn {
+    target: FastTarget
+    timeout_ms: uint
+    connect_timeout_ms: uint
+    insecure: bool
+    con: ?net.TcpConnection (null)
+    buf: Array[u8]
+    buf_pos: uint (0)
+    buf_len: uint (0)
+
+    + static fn new(target: FastTarget, timeout_ms: uint, insecure: bool) FastHttp1Conn {
+        let ct = timeout_ms < 5000 ? timeout_ms : 5000
+        return FastHttp1Conn {
+            target: target
+            timeout_ms: timeout_ms
+            connect_timeout_ms: ct
+            insecure: insecure
+            buf: Array[u8]{ 0 x FAST_BUF_SIZE }
+        }
+    }
+
+    + fn close() {
+        let c = this.con
+        if isset(c) {
+            c.close() _
+            this.con = null
+        }
+        this.buf_pos = 0
+        this.buf_len = 0
+    }
+
+    fn ensure_connected() (net.TcpConnection, bool) !FastHttpError {
+        let existing = this.con
+        if isset(existing) : return (existing, true)
+
+        let c = net.tcp_client(this.target.host, this.target.port, this.connect_timeout_ms) ! {
+            match E {
+                .connect => throw .connect
+                .invalid_host => throw .invalid_host
+                .io(.timeout) => throw .timeout
+                .io(e) => throw .io(e)
+                default => throw .connect
+            }
+        }
+        c.set_timeouts(this.timeout_ms, this.timeout_ms)
+
+        if this.target.is_https {
+            let ssl = net.Ssl.new()
+            if this.insecure : ssl.set_verify(false)
+            c.ssl_connect(ssl, this.connect_timeout_ms) ! {
+                c.close() _
+                if E == .io(.timeout) : throw .timeout
+                throw .ssl
+            }
+        }
+
+        this.con = c
+        this.buf_pos = 0
+        this.buf_len = 0
+        return (c, false)
+    }
+
+    + fn execute() FastResponse !FastHttpError {
+        let con, reused = this.ensure_connected() !>
+
+        let resp = this.send_and_read(con) ! {
+            this.close()
+            // Reused keep-alive socket may have been closed by the server between requests; retry once
+            if reused && (E is .closed || E is .io) {
+                let fresh, _ = this.ensure_connected() !>
+                return this.send_and_read(fresh) ! {
+                    this.close()
+                    throw E
+                }
+            }
+            throw E
+        }
+        return resp
+    }
+
+    fn send_and_read(con: net.TcpConnection) FastResponse !FastHttpError {
+        con.write(this.target.request_bytes) ! {
+            if E == .timeout : throw .timeout
+            if E == .closed : throw .closed
+            throw .io(E)
+        }
+
+        // Shift any unread buffered bytes to the front of buf
+        this.compact_buf()
+
+        // Read until "\r\n\r\n" ends the HTTP response header section
+        let header_end: uint = 0
+        let found = false
+        while !found {
+            let idx = find_header_end(this.buf, this.buf_pos, this.buf_len)
+            if idx > 0 {
+                header_end = idx
+                found = true
+                break
+            }
+            if this.buf_len >= FAST_MAX_HEADER_SIZE : throw .response_too_large
+            let n = this.read_more(con) !>
+            if n == 0 : throw .closed
+        }
+
+        let head_start = this.buf_pos
+        let body_start = header_end
+
+        // Parse status line: "HTTP/1.x NNN..."
+        if header_end - head_start < 12 : throw .invalid_response
+        if this.buf[head_start] != 'H' || this.buf[head_start + 1] != 'T' || this.buf[head_start + 2] != 'T' || this.buf[head_start + 3] != 'P' {
+            throw .invalid_response
+        }
+        let is_http10 = this.buf[head_start + 7] == '0'
+        let d0 = this.buf[head_start + 9]
+        let d1 = this.buf[head_start + 10]
+        let d2 = this.buf[head_start + 11]
+        if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' : throw .invalid_response
+        let status: u16 = ((d0 - '0').to(u16) * 100) + ((d1 - '0').to(u16) * 10) + (d2 - '0').to(u16)
+
+        // Scan header lines in place without allocating Strings or Maps
+        let has_cl = false
+        let content_length: uint = 0
+        let is_chunked = false
+        let conn_close = is_http10 || !this.target.keep_alive
+        let conn_keep_alive = false
+        let has_location = false
+
+        let pos = find_crlf(this.buf, head_start, header_end)
+        if pos == 0 : throw .invalid_response
+        pos += 2 // skip status line CRLF
+
+        while pos + 2 < header_end {
+            let line_end = find_crlf(this.buf, pos, header_end)
+            if line_end == 0 || line_end == pos : break
+            let colon = find_byte(this.buf, pos, line_end, ':')
+            if colon > pos {
+                let name_len = colon - pos
+                let val_start = colon + 1
+                while val_start < line_end && (this.buf[val_start] == ' ' || this.buf[val_start] == '\t') : val_start++
+                let val_end = line_end
+                while val_end > val_start && (this.buf[val_end - 1] == ' ' || this.buf[val_end - 1] == '\t') : val_end--
+
+                if name_len == 14 && eq_ci(this.buf, pos, "content-length") {
+                    content_length = parse_uint_slice(this.buf, val_start, val_end) ! throw .invalid_response
+                    has_cl = true
+                } else if name_len == 17 && eq_ci(this.buf, pos, "transfer-encoding") {
+                    if contains_ci(this.buf, val_start, val_end, "chunked") : is_chunked = true
+                } else if name_len == 10 && eq_ci(this.buf, pos, "connection") {
+                    if contains_ci(this.buf, val_start, val_end, "close") : conn_close = true
+                    else if contains_ci(this.buf, val_start, val_end, "keep-alive") : conn_keep_alive = true
+                } else if name_len == 8 && eq_ci(this.buf, pos, "location") {
+                    has_location = true
+                }
+            }
+            pos = line_end + 2
+        }
+
+        if is_http10 && conn_keep_alive && this.target.keep_alive : conn_close = false
+
+        this.buf_pos = body_start
+
+        // Read/drain body
+        let body_bytes: uint = 0
+        let no_body = this.target.is_head || status == 204 || status == 304 || (status >= 100 && status < 200)
+        if !no_body {
+            if is_chunked {
+                body_bytes = this.drain_chunked(con) !>
+            } else if has_cl {
+                body_bytes = this.drain_fixed(con, content_length) !>
+            } else {
+                // Close-delimited body
+                body_bytes = this.drain_until_eof(con) !>
+                conn_close = true
+            }
+        }
+
+        if conn_close : this.close()
+
+        return FastResponse {
+            status: status
+            body_bytes: body_bytes
+            has_location: has_location
+        }
+    }
+
+    fn compact_buf() {
+        if this.buf_pos == 0 : return
+        if this.buf_pos >= this.buf_len {
+            this.buf_pos = 0
+            this.buf_len = 0
+            return
+        }
+        let rem = this.buf_len - this.buf_pos
+        mem.move(this.buf.view(this.buf_pos, rem), this.buf.view(0, rem))
+        this.buf_pos = 0
+        this.buf_len = rem
+    }
+
+    fn read_more(con: net.TcpConnection) uint !FastHttpError {
+        if this.buf_len == this.buf.length {
+            if this.buf_pos > 0 {
+                this.compact_buf()
+            } else {
+                // Grow buffer only if header exceeds 16 KB
+                let next_cap = this.buf.length * 2
+                let bigger = Array[u8]{ 0 x next_cap }
+                mem.copy(this.buf.view(0, this.buf_len), bigger.view(0, this.buf_len))
+                this.buf = bigger
+            }
+        }
+        let n = con.read(this.buf.view(this.buf_len, this.buf.length - this.buf_len)) ! {
+            if E == .timeout : throw .timeout
+            if E == .closed : throw .closed
+            throw .io(E)
+        }
+        this.buf_len += n
+        return n
+    }
+
+    fn drain_fixed(con: net.TcpConnection, total: uint) uint !FastHttpError {
+        let avail = this.buf_len - this.buf_pos
+        if avail >= total {
+            this.buf_pos += total
+            return total
+        }
+        let remaining = total - avail
+        this.buf_pos = 0
+        this.buf_len = 0
+        while remaining > 0 {
+            let n = con.read(this.buf.view(0, this.buf.length)) ! {
+                if E == .timeout : throw .timeout
+                if E == .closed : throw .closed
+                throw .io(E)
+            }
+            if n == 0 : throw .closed
+            if n >= remaining {
+                this.buf_pos = remaining
+                this.buf_len = n
+                return total
+            }
+            remaining -= n
+        }
+        return total
+    }
+
+    fn drain_chunked(con: net.TcpConnection) uint !FastHttpError {
+        let total: uint = 0
+        while true {
+            // Read chunk-size line ending in CRLF
+            let line_end: uint = 0
+            while true {
+                line_end = find_crlf(this.buf, this.buf_pos, this.buf_len)
+                if line_end > 0 : break
+                this.compact_buf()
+                let n = this.read_more(con) !>
+                if n == 0 : throw .closed
+            }
+            let size = parse_hex_chunk_size(this.buf, this.buf_pos, line_end) ! throw .invalid_response
+            this.buf_pos = line_end + 2
+
+            if size == 0 {
+                // Consume trailer headers until empty CRLF line
+                while true {
+                    if this.buf_len - this.buf_pos >= 2 && this.buf[this.buf_pos] == '\r' && this.buf[this.buf_pos + 1] == '\n' {
+                        this.buf_pos += 2
+                        return total
+                    }
+                    let tend = find_crlf(this.buf, this.buf_pos, this.buf_len)
+                    if tend > 0 {
+                        this.buf_pos = tend + 2
+                        continue
+                    }
+                    this.compact_buf()
+                    let n = this.read_more(con) !>
+                    if n == 0 : return total
+                }
+            }
+
+            // Skip `size` payload bytes + trailing "\r\n"
+            total += size
+            this.drain_fixed(con, size + 2) !>
+        }
+    }
+
+    fn drain_until_eof(con: net.TcpConnection) uint !FastHttpError {
+        let total = this.buf_len - this.buf_pos
+        this.buf_pos = 0
+        this.buf_len = 0
+        while true {
+            let n = con.read(this.buf.view(0, this.buf.length)) ! {
+                if E == .closed : return total
+                if E == .timeout : throw .timeout
+                throw .io(E)
+            }
+            if n == 0 : return total
+            total += n
+        }
+    }
+}
+
+fn find_header_end(buf: Array[u8], start: uint, end: uint) uint {
+    if end < start + 4 : return 0
+    let i = start
+    let limit = end - 3
+    while i < limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return i + 4
+        }
+        i++
+    }
+    return 0
+}
+
+fn find_crlf(buf: Array[u8], start: uint, end: uint) uint {
+    if end < start + 2 : return 0
+    let i = start
+    let limit = end - 1
+    while i < limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' : return i
+        i++
+    }
+    return 0
+}
+
+fn find_byte(buf: Array[u8], start: uint, end: uint, target: u8) uint {
+    let i = start
+    while i < end {
+        if buf[i] == target : return i
+        i++
+    }
+    return 0
+}
+
+fn ascii_lower(b: u8) u8 {
+    return (b >= 'A' && b <= 'Z') ? b + 32 : b
+}
+
+fn eq_ci(buf: Array[u8], offset: uint, lower_needle: String) bool {
+    let i: uint = 0
+    while i < lower_needle.bytes {
+        if ascii_lower(buf[offset + i]) != lower_needle[i] : return false
+        i++
+    }
+    return true
+}
+
+fn contains_ci(buf: Array[u8], start: uint, end: uint, lower_needle: String) bool {
+    let nlen = lower_needle.bytes
+    if end < start + nlen : return false
+    let i = start
+    let limit = end - nlen + 1
+    while i < limit {
+        if eq_ci(buf, i, lower_needle) : return true
+        i++
+    }
+    return false
+}
+
+fn parse_uint_slice(buf: Array[u8], start: uint, end: uint) uint !FastHttpError {
+    if start >= end : throw .invalid_response
+    let v: uint = 0
+    let i = start
+    while i < end {
+        let ch = buf[i]
+        if ch < '0' || ch > '9' : throw .invalid_response
+        v = v * 10 + (ch - '0').to(uint)
+        i++
+    }
+    return v
+}
+
+fn parse_hex_chunk_size(buf: Array[u8], start: uint, end: uint) uint !FastHttpError {
+    let i = start
+    while i < end && (buf[i] == ' ' || buf[i] == '\t') : i++
+    let digits: uint = 0
+    let v: uint = 0
+    while i < end {
+        let ch = buf[i]
+        if ch == ';' || ch == ' ' || ch == '\t' : break
+        let d: uint = 0
+        if ch >= '0' && ch <= '9' : d = (ch - '0').to(uint)
+        else if ch >= 'a' && ch <= 'f' : d = (ch - 'a').to(uint) + 10
+        else if ch >= 'A' && ch <= 'F' : d = (ch - 'A').to(uint) + 10
+        else : throw .invalid_response
+        v = (v << 4) | d
+        digits++
+        i++
+    }
+    if digits == 0 : throw .invalid_response
+    return v
+}

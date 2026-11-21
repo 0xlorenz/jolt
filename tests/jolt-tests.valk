@@ -206,6 +206,9 @@ synctest "End-to-end HTTP/1.1 load test against local server" {
         if req.path == "/fail" {
             return http.Response.text("boom", 500)
         }
+        if req.path == "/redir" {
+            return http.Response.redirect("/ok", 302)
+        }
         return http.Response.text("hello from server", 200)
     })
     srv.show_info = false
@@ -229,7 +232,7 @@ synctest "End-to-end HTTP/1.1 load test against local server" {
     assert(snap.stats.ok_requests == 40)
     assert(snap.stats.err_requests == 0)
     assert(snap.stats.bytes_read == 40 * "hello from server".bytes)
-    assert((snap.stats.status_counts.get("200") !? 0) == 40)
+    assert(snap.stats.status_count(200) == 40)
 
     // 2. POST with custom header and body
     let post_cfg = jolt.RunConfig {
@@ -262,7 +265,51 @@ synctest "End-to-end HTTP/1.1 load test against local server" {
     assert(fail_snap.stats.total_requests == 6)
     assert(fail_snap.stats.ok_requests == 0)
     assert(fail_snap.stats.err_requests == 6)
-    assert((fail_snap.stats.status_counts.get("500") !? 0) == 6)
+    assert(fail_snap.stats.status_count(500) == 6)
+
+    // 4. Redirect following falls back cleanly to http.Client
+    let redir_cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:18741/redir"
+        method: "GET"
+        connections: 2
+        threads: 1
+        max_requests: 4
+        follow_redirects: true
+        timeout_ms: 5000
+    }
+    let redir_snap = (jolt.LoadRunner.start(redir_cfg) ! panic("start redir runner")).wait()
+    assert(redir_snap.stats.total_requests == 4)
+    assert(redir_snap.stats.status_count(200) == 4)
+    assert(redir_snap.stats.bytes_read == 4 * "hello from server".bytes)
+
+    // 5. Redirect without following records 302 directly on fast path
+    let noredir_cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:18741/redir"
+        method: "GET"
+        connections: 2
+        threads: 1
+        max_requests: 4
+        follow_redirects: false
+        timeout_ms: 5000
+    }
+    let noredir_snap = (jolt.LoadRunner.start(noredir_cfg) ! panic("start noredir runner")).wait()
+    assert(noredir_snap.stats.total_requests == 4)
+    assert(noredir_snap.stats.status_count(302) == 4)
+
+    // 6. --no-keepalive works cleanly across multiple requests
+    let noka_cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:18741/ok"
+        method: "GET"
+        connections: 2
+        threads: 1
+        max_requests: 6
+        keep_alive: false
+        timeout_ms: 5000
+    }
+    let noka_snap = (jolt.LoadRunner.start(noka_cfg) ! panic("start noka runner")).wait()
+    assert(noka_snap.stats.total_requests == 6)
+    assert(noka_snap.stats.status_count(200) == 6)
+    assert(noka_snap.stats.bytes_read == 6 * "hello from server".bytes)
 
     srv.shutdown()
     await running _

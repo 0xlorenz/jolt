@@ -7,7 +7,7 @@ use valk.signal
 use cli
 use tui
 
-value JOLT_VERSION ("0.1.0")
+value JOLT_VERSION ("0.1.1")
 
 + fn build_cli() cli.App {
     let app = cli.App.new("jolt", "Fast HTTP/1.1 & HTTP/2 load tester with a live TUI", JOLT_VERSION)
