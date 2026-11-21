@@ -36,8 +36,13 @@ value HIST_NUM_BUCKETS (1600)
     }
 
     + fn record(us: uint) {
+        this.record_many(us, 1)
+    }
+
+    + fn record_many(us: uint, n: uint) {
+        if n == 0 : return
         let idx = hist_bucket_index(us)
-        this.buckets[idx] = this.buckets[idx] + 1
+        this.buckets[idx] = this.buckets[idx] + n
         if this.count == 0 {
             this.min_us = us
             this.max_us = us
@@ -45,8 +50,8 @@ value HIST_NUM_BUCKETS (1600)
             if us < this.min_us : this.min_us = us
             if us > this.max_us : this.max_us = us
         }
-        this.count++
-        this.sum_us += us
+        this.count += n
+        this.sum_us += us * n
     }
 
     + fn merge(other: Histogram) {

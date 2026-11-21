@@ -37,9 +37,10 @@ fn status_color(code: uint, text: String, color: bool) String {
     let bps = snap.bytes_per_sec()
     let avg_size: uint = st.total_requests > 0 ? st.bytes_read / st.total_requests : 0
     let proto = cfg.http2 ? "HTTP/2" : "HTTP/1.1"
+    let pipe_tag = cfg.pipeline > 1 ? ", pipeline " + cfg.pipeline : ""
 
     out.write("\n")
-    out.write(style_header("jolt", color) + " " + cfg.method + " " + cfg.url + " " + style_dim("(" + proto + ", " + cfg.connections + " conns, " + cfg.threads + " threads)", color) + "\n\n")
+    out.write(style_header("jolt", color) + " " + cfg.method + " " + cfg.url + " " + style_dim("(" + proto + ", " + cfg.connections + " conns, " + cfg.threads + " threads" + pipe_tag + ")", color) + "\n\n")
 
     out.write(style_header("Summary:", color) + "\n")
     let sr = st.success_rate()
@@ -74,7 +75,7 @@ fn status_color(code: uint, text: String, color: bool) String {
                 let filled = (b.count * 32) / max_c
                 let bar = filled > 0 ? "■".repeat(filled) : ""
                 let label = pad_left(format_duration_us(b.upper_us), 10)
-                let cnt = pad_left(format_count(b.count), 9)
+                let cnt = pad_left(format_count(b.count), 10)
                 out.write("  " + label + " [" + cnt + "] " + (color ? bar.ansi.cyan() : bar) + "\n")
             }
         }
@@ -108,6 +109,7 @@ fn status_color(code: uint, text: String, color: bool) String {
     root.set("protocol", cfg.http2 ? "h2" : "http/1.1")
     root.set("connections", cfg.connections)
     root.set("threads", cfg.threads)
+    root.set("pipeline", cfg.pipeline)
 
     let summary = json.new_object()
     summary.set("total_requests", st.total_requests)

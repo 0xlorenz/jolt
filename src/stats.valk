@@ -62,6 +62,29 @@ value STATUS_FAST_LIMIT (600)
         }
     }
 
+    + fn record_response_batch(out: Array[FastResponse], count: uint, latency_us: uint) {
+        if count == 0 : return
+        this.hist.record_many(latency_us, count)
+        this.total_requests += count
+        let k: uint = 0
+        while k < count {
+            let r = out[k]
+            let status = r.status
+            if status >= 200 && status < 400 : this.ok_requests++
+            else : this.err_requests++
+            this.bytes_read += r.body_bytes
+            let code = status.to(uint)
+            if code < STATUS_FAST_LIMIT {
+                this.status_fast[code] = this.status_fast[code] + 1
+            } else {
+                let key = code.to_string()
+                let prev = this.status_other.get(key) !? 0
+                this.status_other.set(key, prev + 1)
+            }
+            k++
+        }
+    }
+
     + fn record_error(label: String, latency_us: uint) {
         this.total_requests++
         this.err_requests++
@@ -180,11 +203,17 @@ value STATUS_FAST_LIMIT (600)
     }
 
     + fn claim_request(max_requests: uint) bool {
-        if max_requests == 0 : return true
+        return this.claim_batch(max_requests, 1) > 0
+    }
+
+    + fn claim_batch(max_requests: uint, want: uint) uint {
+        if max_requests == 0 : return want
         while true {
             let cur = atomic_load(this.req_claimed)
-            if cur >= max_requests : return false
-            if atomic_cas(this.req_claimed, cur, cur + 1) : return true
+            if cur >= max_requests : return 0
+            let rem = max_requests - cur
+            let take = rem < want ? rem : want
+            if atomic_cas(this.req_claimed, cur, cur + take) : return take
         }
     }
 

@@ -24,7 +24,9 @@ class ThreadJob $atomic {
     fast_host: String
     fast_port: u16
     fast_request_bytes: String
+    fast_batch_bytes: String
     fast_is_head: bool
+    pipeline: uint
     conns: uint
     duration_ms: uint
     max_requests: uint
@@ -62,7 +64,7 @@ class ThreadLocalState {
             h_names.append(pair.name)
             h_values.append(pair.value)
         }
-        let fast_target = build_fast_target(cfg.url, cfg.method, h_names, h_values, cfg.body, cfg.keep_alive)
+        let fast_target = build_fast_target(cfg.url, cfg.method, h_names, h_values, cfg.body, cfg.keep_alive, cfg.pipeline)
 
         let threads = Array[thread.Thread[void]]{}
         let base_conns = cfg.connections / num_threads
@@ -82,7 +84,9 @@ class ThreadLocalState {
                 fast_host: fast_target.host
                 fast_port: fast_target.port
                 fast_request_bytes: fast_target.request_bytes
+                fast_batch_bytes: fast_target.batch_bytes
                 fast_is_head: fast_target.is_head
+                pipeline: fast_target.pipeline
                 conns: tc
                 duration_ms: cfg.duration_ms
                 max_requests: cfg.max_requests
@@ -174,6 +178,8 @@ fn run_worker_thread(job: ThreadJob) {
             host: job.fast_host
             port: job.fast_port
             request_bytes: job.fast_request_bytes
+            batch_bytes: job.fast_batch_bytes
+            pipeline: job.pipeline
             is_head: job.fast_is_head
             keep_alive: job.keep_alive
         }
@@ -269,10 +275,40 @@ fn run_fast_http1_coro(
         decompress: false
     }
 
+    let pipeline = target.pipeline
+    let batch_out = Array[FastResponse]{ FastResponse { status: 0, body_bytes: 0, has_location: false } x pipeline }
+
     let now_us = time.mono_us()
     while true {
         if atomic_load(job.shared.stop) : break
         if deadline_us > 0 && now_us >= deadline_us : break
+
+        if pipeline > 1 {
+            let want = job.shared.claim_batch(job.max_requests, pipeline)
+            if want == 0 : break
+            if !pace_rate_limit(job, deadline_us, state) : break
+
+            let t0 = state.interval_us > 0 ? time.mono_us() : now_us
+            let got = conn.execute_batch(want, batch_out) ! {
+                let t1 = time.mono_us()
+                let dt = t1 - t0
+                let label = E.label()
+                let k: uint = 0
+                while k < want {
+                    state.stats.record_error(label, dt)
+                    k++
+                }
+                now_us = t1
+                maybe_flush(job.shared, state, t1)
+                continue
+            }
+            let t1 = time.mono_us()
+            state.stats.record_response_batch(batch_out, got, t1 - t0)
+            now_us = t1
+            maybe_flush(job.shared, state, t1)
+            continue
+        }
+
         if !job.shared.claim_request(job.max_requests) : break
         if !pace_rate_limit(job, deadline_us, state) : break
 

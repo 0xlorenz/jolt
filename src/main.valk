@@ -7,7 +7,7 @@ use valk.signal
 use cli
 use tui
 
-value JOLT_VERSION ("0.1.1")
+value JOLT_VERSION ("0.2.0")
 
 + fn build_cli() cli.App {
     let app = cli.App.new("jolt", "Fast HTTP/1.1 & HTTP/2 load tester with a live TUI", JOLT_VERSION)
@@ -24,6 +24,7 @@ value JOLT_VERSION ("0.1.1")
     root.option("body", "b", "Request body string", "", "data")
     root.option("body-file", "B", "Read request body from a file", "", "path")
     root.option("rate", "r", "Target rate limit in requests/sec (0 = unlimited)", "0", "rps")
+    root.option("pipeline", "p", "HTTP/1.1 pipeline depth per connection", "1", "num")
     root.option("timeout", "", "Per-request timeout (e.g. 5s, 10s)", "10s", "dur")
 
     root.flag("http2", "", "Use HTTP/2 (ALPN h2 on HTTPS, h2c on HTTP)")
@@ -55,6 +56,11 @@ value JOLT_VERSION ("0.1.1")
 
     let rate = ctx.float("rate", 0.0) ! throw .invalid_option("--rate must be a non-negative number")
     if rate < 0.0 : throw .invalid_option("--rate cannot be negative")
+
+    let pipe_i = ctx.int("pipeline", 1) ! throw .invalid_option("--pipeline must be a positive integer")
+    if pipe_i < 1 : throw .invalid_option("--pipeline must be at least 1")
+    if pipe_i > 1 && ctx.flag("http2") : throw .invalid_option("--pipeline cannot be combined with --http2")
+    if pipe_i > 1 && ctx.flag("no-keepalive") : throw .invalid_option("--pipeline requires keep-alive")
 
     let duration_ms = parse_duration_ms(ctx.value("duration")) !>
     let timeout_ms = parse_duration_ms(ctx.value("timeout")) !>
@@ -98,6 +104,7 @@ value JOLT_VERSION ("0.1.1")
         body: body
         http2: ctx.flag("http2")
         keep_alive: !ctx.flag("no-keepalive")
+        pipeline: pipe_i.to(uint)
         follow_redirects: !ctx.flag("no-redirects")
         insecure: ctx.flag("insecure")
         use_tui: use_tui

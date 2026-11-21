@@ -32,6 +32,9 @@ jolt -n 10000 -c 100 --http2 https://example.com/health
 # POST JSON with custom headers and rate limit (500 req/s)
 jolt -m POST -H "Content-Type: application/json" -b '{"ping":true}' -r 500 http://127.0.0.1:8080/events
 
+# Pipelined HTTP/1.1 (16 requests per write, like wrk -s pipe.lua -- 16)
+jolt -c 900 -t 8 -d 5s -p 16 http://127.0.0.1:9000/plaintext
+
 # Machine-readable JSON report (for CI / scripts)
 jolt -n 5000 --json http://127.0.0.1:8080/
 ```
@@ -51,6 +54,7 @@ Press `q` or `Ctrl+C` at any time during a run to stop early and print the final
 | `-b`, `--body <data>` | Request body string | — |
 | `-B`, `--body-file <path>` | Read request body from file | — |
 | `-r`, `--rate <rps>` | Target rate limit in requests/sec (`0` = unlimited) | `0` |
+| `-p`, `--pipeline <num>` | HTTP/1.1 pipeline depth per connection | `1` |
 | `--timeout <dur>` | Per-request timeout | `10s` |
 | `--http2` | Use HTTP/2 (ALPN `h2` on HTTPS, `h2c` on HTTP) | off |
 | `--no-keepalive` | Disable HTTP keep-alive connection reuse | off |

@@ -42,6 +42,8 @@ value FAST_MAX_HEADER_SIZE (65536)
     + host: String
     + port: u16
     + request_bytes: String
+    + batch_bytes: String
+    + pipeline: uint
     + is_head: bool
     + keep_alive: bool
 }
@@ -58,7 +60,8 @@ value FAST_MAX_HEADER_SIZE (65536)
     header_names: Array[String],
     header_values: Array[String],
     body: String,
-    keep_alive: bool
+    keep_alive: bool,
+    pipeline: uint (1)
 ) FastTarget {
     let u = url.parse(raw_url)
     let is_https = u.scheme.lower() == "https"
@@ -118,11 +121,17 @@ value FAST_MAX_HEADER_SIZE (65536)
     req.write("\r\n")
     if body.bytes > 0 : req.write(body)
 
+    let single = req.to_string()
+    let depth = pipeline > 0 ? pipeline : 1
+    let batch = depth == 1 ? single : single.repeat(depth)
+
     return FastTarget {
         is_https: is_https
         host: u.host
         port: port
-        request_bytes: req.to_string()
+        request_bytes: single
+        batch_bytes: batch
+        pipeline: depth
         is_head: method == "HEAD"
         keep_alive: keep_alive
     }
@@ -194,12 +203,12 @@ value FAST_MAX_HEADER_SIZE (65536)
     + fn execute() FastResponse !FastHttpError {
         let con, reused = this.ensure_connected() !>
 
-        let resp = this.send_and_read(con) ! {
+        let resp = this.send_and_read_one(con) ! {
             this.close()
             // Reused keep-alive socket may have been closed by the server between requests; retry once
             if reused && (E is .closed || E is .io) {
                 let fresh, _ = this.ensure_connected() !>
-                return this.send_and_read(fresh) ! {
+                return this.send_and_read_one(fresh) ! {
                     this.close()
                     throw E
                 }
@@ -209,16 +218,63 @@ value FAST_MAX_HEADER_SIZE (65536)
         return resp
     }
 
-    fn send_and_read(con: net.TcpConnection) FastResponse !FastHttpError {
+    // Sends `count` pipelined HTTP/1.1 requests in one write and reads up to `count` responses into `out`.
+    + fn execute_batch(count: uint, out: Array[FastResponse]) uint !FastHttpError {
+        let con, reused = this.ensure_connected() !>
+
+        let got = this.send_and_read_batch(con, count, out) ! {
+            this.close()
+            if reused && (E is .closed || E is .io) {
+                let fresh, _ = this.ensure_connected() !>
+                return this.send_and_read_batch(fresh, count, out) ! {
+                    this.close()
+                    throw E
+                }
+            }
+            throw E
+        }
+        return got
+    }
+
+    fn send_and_read_one(con: net.TcpConnection) FastResponse !FastHttpError {
         con.write(this.target.request_bytes) ! {
             if E == .timeout : throw .timeout
             if E == .closed : throw .closed
             throw .io(E)
         }
+        return this.read_one_response(con) !>
+    }
 
-        // Shift any unread buffered bytes to the front of buf
-        this.compact_buf()
+    fn send_and_read_batch(con: net.TcpConnection, count: uint, out: Array[FastResponse]) uint !FastHttpError {
+        let bytes = count == this.target.pipeline
+            ? this.target.batch_bytes.view()
+            : this.target.batch_bytes.view(0, this.target.request_bytes.bytes * count)
 
+        con.write(bytes) ! {
+            if E == .timeout : throw .timeout
+            if E == .closed : throw .closed
+            throw .io(E)
+        }
+
+        let got: uint = 0
+        while got < count {
+            let resp = this.read_one_response(con) ! {
+                // If we already read some responses from this batch, report them cleanly before closing
+                if got > 0 {
+                    this.close()
+                    return got
+                }
+                throw E
+            }
+            out[got] = resp
+            got++
+            // Server closed connection mid-batch; stop reading further responses from this socket
+            if !isset(this.con) : break
+        }
+        return got
+    }
+
+    fn read_one_response(con: net.TcpConnection) FastResponse !FastHttpError {
         // Read until "\r\n\r\n" ends the HTTP response header section
         let header_end: uint = 0
         let found = false
@@ -229,6 +285,7 @@ value FAST_MAX_HEADER_SIZE (65536)
                 found = true
                 break
             }
+            if this.buf_pos > 0 : this.compact_buf()
             if this.buf_len >= FAST_MAX_HEADER_SIZE : throw .response_too_large
             let n = this.read_more(con) !>
             if n == 0 : throw .closed

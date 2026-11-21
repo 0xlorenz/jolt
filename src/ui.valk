@@ -177,7 +177,7 @@ class LatencyBarsWidget is tui.Widget {
     }
 
     fn render_header(frame: tui.Frame, area: tui.Rect) {
-        let proto = this.cfg.http2 ? "HTTP/2" : "HTTP/1.1"
+        let proto = this.cfg.http2 ? "HTTP/2" : (this.cfg.pipeline > 1 ? "HTTP/1.1 x" + this.cfg.pipeline : "HTTP/1.1")
         let mode = this.cfg.max_requests > 0
             ? format_count(this.cfg.max_requests) + " reqs"
             : format_duration_sec(this.cfg.duration_ms.to(f64) / 1000.0)

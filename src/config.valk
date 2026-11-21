@@ -42,6 +42,7 @@ use valk.http
     + body: String ("")
     + http2: bool (false)
     + keep_alive: bool (true)
+    + pipeline: uint (1)
     + follow_redirects: bool (true)
     + insecure: bool (false)
     + use_tui: bool (true)

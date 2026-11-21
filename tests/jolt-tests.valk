@@ -311,6 +311,22 @@ synctest "End-to-end HTTP/1.1 load test against local server" {
     assert(noka_snap.stats.status_count(200) == 6)
     assert(noka_snap.stats.bytes_read == 6 * "hello from server".bytes)
 
+    // 7. Pipelined HTTP/1.1 (-p 16) with partial tail batch (-n 50)
+    let pipe_cfg = jolt.RunConfig {
+        url: "http://127.0.0.1:18741/ok"
+        method: "GET"
+        connections: 4
+        threads: 2
+        max_requests: 50
+        pipeline: 16
+        timeout_ms: 5000
+    }
+    let pipe_snap = (jolt.LoadRunner.start(pipe_cfg) ! panic("start pipe runner")).wait()
+    assert(pipe_snap.stats.total_requests == 50)
+    assert(pipe_snap.stats.ok_requests == 50)
+    assert(pipe_snap.stats.status_count(200) == 50)
+    assert(pipe_snap.stats.bytes_read == 50 * "hello from server".bytes)
+
     srv.shutdown()
     await running _
 }
