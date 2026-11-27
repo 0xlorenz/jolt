@@ -7,7 +7,7 @@ A fast HTTP/1.1 & HTTP/2 load tester with a live terminal UI, written in [Valk](
 Install globally with [`vman`](https://github.com/valk-lang/vman):
 
 ```bash
-vman global install github.com/ctxcode/jolt
+vman global install github.com/zikue/jolt
 ```
 
 Or build from source:

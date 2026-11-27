@@ -16,13 +16,13 @@
     },
     "dependencies": {
         "cli": {
-            "src": "github.com/ctxcode/valk-cli",
+            "src": "github.com/zikue/valk-cli",
             "version": "0.4.x",
             "current": "0.4.0",
             "current_hash": "819f8dceab4317233f8e608837df787369461efe"
         },
         "tui": {
-            "src": "github.com/ctxcode/valk-tui",
+            "src": "github.com/zikue/valk-tui",
             "version": "0.2.x",
             "current": "0.2.0",
             "current_hash": "4d911e23c9602c3b0ce20b2be6d81b79ebfc0071"
