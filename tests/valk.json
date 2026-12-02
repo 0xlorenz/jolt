@@ -5,7 +5,7 @@
             "src": "../"
         },
         "tui": {
-            "src": "../vendor/github-zikue-valk-tui/0.2.0"
+            "src": "../vendor/github-0xlorenz-valk-tui/0.2.0"
         }
     }
 }
